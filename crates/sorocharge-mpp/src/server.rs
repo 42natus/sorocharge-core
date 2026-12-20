@@ -21,9 +21,10 @@ use sorocharge_signer::{
 };
 use std::sync::atomic::{AtomicI64, Ordering};
 use stellar_xdr::{
-    Hash as XdrHash, Limits, Preconditions, ReadXdr, ScAddress, SorobanCredentials,
-    TransactionEnvelope,
+    Hash as XdrHash, Limits, Preconditions, ReadXdr, ScAddress, SequenceNumber, SorobanCredentials,
+    Transaction, TransactionEnvelope,
 };
+use tokio::sync::Mutex;
 
 use crate::error::MppError;
 use crate::header::{build_www_authenticate_header, encode_base64url_jcs};
@@ -133,6 +134,18 @@ fn legacy_credential_fields(credentials: &SorobanCredentials) -> Result<(Address
     }
 }
 
+fn is_bad_sequence_error(error: &stellar_rpc_client::Error) -> bool {
+    let reason = match error {
+        stellar_rpc_client::Error::TransactionSubmissionFailed(reason)
+        | stellar_rpc_client::Error::TransactionFailed(reason) => reason,
+        _ => return false,
+    };
+    let normalized = reason.to_ascii_lowercase();
+    normalized.contains("txbadseq")
+        || normalized.contains("tx_bad_seq")
+        || normalized.contains("bad sequence")
+}
+
 /// The MPP server: verifies and settles `"stellar"`/`"charge"` payments,
 /// optionally sponsoring transaction fees from its own account.
 pub struct MppServer<'a> {
@@ -140,6 +153,8 @@ pub struct MppServer<'a> {
     signer: &'a dyn Signer,
     network_passphrase: String,
     config: MppServerConfig,
+    /// Next sequence number to reserve from the fee-paying server account.
+    server_next_sequence: Mutex<Option<i64>>,
     /// Time at which the current challenge was issued, set by
     /// `build_challenge_header`. Used for replay protection in
     /// `settle_push_mode` to verify the transaction's ledger close time
@@ -199,8 +214,100 @@ impl<'a> MppServer<'a> {
             signer,
             network_passphrase,
             config,
+            server_next_sequence: Mutex::new(None),
             challenge_issued_at: AtomicI64::new(0),
         }
+    }
+
+    async fn account_next_sequence(&self) -> Result<i64, MppError> {
+        let account = call_with_timeout(
+            self.config.rpc_timeout,
+            "getAccount",
+            self.rpc.get_account(&self.server_address().to_string()),
+            |e| MppError::RpcFailed {
+                reason: e.to_string(),
+            },
+        )
+        .await?;
+        account
+            .seq_num
+            .0
+            .checked_add(1)
+            .ok_or(MppError::SequenceNumberOverflow)
+    }
+
+    async fn next_server_sequence(&self, next: &mut Option<i64>) -> Result<i64, MppError> {
+        if let Some(sequence) = *next {
+            return Ok(sequence);
+        }
+        let sequence = self.account_next_sequence().await?;
+        *next = Some(sequence);
+        Ok(sequence)
+    }
+
+    async fn resync_server_sequence_locked(&self, next: &mut Option<i64>) -> Result<(), MppError> {
+        let observed_next = self.account_next_sequence().await?;
+        *next = Some(next.map_or(observed_next, |reserved_next| {
+            reserved_next.max(observed_next)
+        }));
+        Ok(())
+    }
+
+    async fn resync_after_submission_error(
+        &self,
+        error: &stellar_rpc_client::Error,
+        next: &mut Option<i64>,
+    ) -> Result<(), MppError> {
+        if is_bad_sequence_error(error) {
+            self.resync_server_sequence_locked(next).await?;
+        }
+        Ok(())
+    }
+
+    async fn submit_sponsored_transaction(
+        &self,
+        mut transaction: Transaction,
+    ) -> Result<stellar_rpc_client::GetTransactionResponse, MppError> {
+        let mut next = self.server_next_sequence.lock().await;
+        let sequence = self.next_server_sequence(&mut next).await?;
+        let next_sequence = sequence
+            .checked_add(1)
+            .ok_or(MppError::SequenceNumberOverflow)?;
+        transaction.seq_num = SequenceNumber(sequence);
+        let network_id = network_id_hash(&self.network_passphrase);
+        let envelope = sign_transaction(transaction, self.signer, network_id)?;
+
+        let hash = match tokio::time::timeout(
+            self.config.rpc_timeout,
+            self.rpc.send_transaction(&envelope),
+        )
+        .await
+        {
+            Err(_) => {
+                return Err(MppError::RpcTimeout {
+                    method: "sendTransaction".to_string(),
+                });
+            }
+            Ok(Err(error)) => {
+                let reason = error.to_string();
+                self.resync_after_submission_error(&error, &mut next)
+                    .await?;
+                return Err(MppError::SettlementFailed { reason });
+            }
+            Ok(Ok(hash)) => hash,
+        };
+        *next = Some(next_sequence);
+        drop(next);
+
+        call_with_timeout(
+            self.config.rpc_timeout,
+            "getTransaction",
+            self.rpc.get_transaction_polling(&hash, None),
+            |e| MppError::SettlementFailed {
+                reason: e.to_string(),
+            },
+        )
+        .await
     }
 
     fn server_address(&self) -> Address {
@@ -810,16 +917,6 @@ impl<'a> MppServer<'a> {
                     reason: "server signer must be an Ed25519 account".to_string(),
                 });
             };
-            let account = call_with_timeout(
-                self.config.rpc_timeout,
-                "getAccount",
-                self.rpc.get_account(&self.server_address().to_string()),
-                |e| MppError::RpcFailed {
-                    reason: e.to_string(),
-                },
-            )
-            .await?;
-            let next_seq = stellar_xdr::SequenceNumber(account.seq_num.0 + 1);
             let fee = i64::try_from(simulation.min_resource_fee)
                 .unwrap_or(i64::MAX)
                 // simulation.min_resource_fee is u64; i64::MAX is 9.2e18 while
@@ -846,24 +943,28 @@ impl<'a> MppServer<'a> {
             .map_err(|e| MppError::XdrDecodingFailed {
                 reason: e.to_string(),
             })?;
+            let timeout_seconds = self
+                .config
+                .rpc_timeout
+                .as_secs()
+                .saturating_add(u64::from(self.config.rpc_timeout.subsec_nanos() > 0))
+                .max(1);
+            let max_time = u64::try_from(Utc::now().timestamp())
+                .ok()
+                .and_then(|now| now.checked_add(timeout_seconds))
+                .ok_or_else(|| MppError::VerificationFailed {
+                    reason: "settlement time bound exceeds the supported timestamp range"
+                        .to_string(),
+                })?;
             let rebuilt = rebuild_for_settlement(
                 &tx,
                 server_account_id,
                 u32::try_from(fee).unwrap_or(u32::MAX),
-                next_seq,
+                SequenceNumber(0),
                 soroban_data,
+                max_time,
             );
-            let network_id = network_id_hash(&self.network_passphrase);
-            let signed_envelope = sign_transaction(rebuilt, self.signer, network_id)?;
-            call_with_timeout(
-                self.config.rpc_timeout,
-                "sendTransaction",
-                self.rpc.send_transaction_polling(&signed_envelope),
-                |e| MppError::SettlementFailed {
-                    reason: e.to_string(),
-                },
-            )
-            .await?
+            self.submit_sponsored_transaction(rebuilt).await?
         } else {
             call_with_timeout(
                 self.config.rpc_timeout,
@@ -998,13 +1099,15 @@ mod tests {
     use chrono::Duration as ChronoDuration;
     use sorocharge_signer::{build_charge_entry, sign_entry, CredentialKind};
     use stellar_xdr::{
-        AccountId, SequenceNumber, SorobanTransactionData, TransactionV1Envelope, VecM, WriteXdr,
+        AccountId, ContractEventBody, ContractId, DiagnosticEvent, Int128Parts, ScVal,
+        SequenceNumber, SorobanTransactionData, TransactionV1Envelope, VecM, WriteXdr,
     };
 
     use crate::header::encode_base64url_jcs;
-    use crate::test_util::{MockRpc, TestSigner};
+    use crate::test_util::{MockGetTransaction, MockRpc, TestSigner};
     use crate::tx::{build_sponsored_envelope, build_unsponsored_transaction};
     use crate::types::{Challenge, MethodDetails};
+    use std::sync::Arc;
 
     const NETWORK_PASSPHRASE: &str = "Test SDF Network ; September 2015";
     const CURRENT_LEDGER: u32 = 1_000;
@@ -1075,6 +1178,141 @@ mod tests {
             payload,
             source: None,
         }
+    }
+
+    fn transfer_event_for(params: &ChargeParams) -> String {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/golden_vectors/fixtures/sac_native_transfer_events.json"
+        ))
+        .expect("parse transfer event fixture");
+        let event_data = fixture["diagnostic_events_xdr_base64"]
+            .as_array()
+            .expect("fixture events are an array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .find(|encoded| {
+                let Ok(event) = DiagnosticEvent::from_xdr_base64(encoded, Limits::none()) else {
+                    return false;
+                };
+                let ContractEventBody::V0(body) = &event.event.body;
+                matches!(
+                    body.topics.first(),
+                    Some(ScVal::Symbol(symbol)) if symbol.0.to_utf8_string_lossy() == "transfer"
+                )
+            })
+            .expect("fixture has a transfer event");
+        let mut event = DiagnosticEvent::from_xdr_base64(event_data, Limits::none())
+            .expect("decode transfer event");
+        let ContractEventBody::V0(body) = &mut event.event.body;
+        let stellar_xdr::ScAddress::Contract(ContractId(asset_hash)) = &params.asset_contract
+        else {
+            panic!("test asset is a contract");
+        };
+        event.event.contract_id = Some(ContractId(asset_hash.clone()));
+        let mut topics = body.topics.to_vec();
+        topics[1] = ScVal::Address(params.payer.clone());
+        topics[2] = ScVal::Address(params.recipient.clone());
+        body.topics = topics.try_into().expect("transfer topics fit XDR");
+        body.data = ScVal::I128(Int128Parts {
+            hi: (params.amount >> 64) as i64,
+            lo: (params.amount & (u64::MAX as i128)) as u64,
+        });
+        event
+            .to_xdr_base64(Limits::none())
+            .expect("encode transfer event")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_sponsored_settles_reserve_distinct_sequences_and_submit_time_bounds() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        rpc.set_send_transaction_status("PENDING");
+        rpc.set_get_transaction(MockGetTransaction::Success);
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address(), CURRENT_LEDGER + 60);
+        rpc.set_simulation_events(vec![transfer_event_for(&params)]);
+        let entry = signed_entry(&params, &payer);
+        let envelope = build_sponsored_envelope(&params, &entry).expect("sponsored envelope");
+        let transaction = envelope
+            .to_xdr_base64(Limits::none())
+            .expect("encode envelope");
+        let expected = charge_request(true);
+        let credential = credential_for(&expected, Payload::Transaction { transaction });
+        let config = MppServerConfig {
+            rpc_timeout: std::time::Duration::from_secs(5),
+            ..MppServerConfig::default()
+        };
+        let server = Arc::new(MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            config,
+        ));
+        let started_at = Utc::now().timestamp() as u64;
+
+        let (first, second) = tokio::join!(
+            server.settle_credential(&credential, &expected, Utc::now(), false),
+            server.settle_credential(&credential, &expected, Utc::now(), false),
+        );
+        assert!(first.is_ok(), "first settlement failed: {first:?}");
+        assert!(second.is_ok(), "second settlement failed: {second:?}");
+
+        let submitted = rpc.submitted_transactions();
+        assert_eq!(submitted.len(), 2);
+        let mut sequences = Vec::new();
+        let mut bounds = Vec::new();
+        for encoded in submitted {
+            let envelope = TransactionEnvelope::from_xdr_base64(&encoded, Limits::none())
+                .expect("decode submitted envelope");
+            let TransactionEnvelope::Tx(TransactionV1Envelope { tx, .. }) = envelope else {
+                panic!("settlement submits a v1 envelope");
+            };
+            sequences.push(tx.seq_num.0);
+            let Preconditions::Time(time_bounds) = tx.cond else {
+                panic!("sponsored settlement transaction has time bounds");
+            };
+            bounds.push(time_bounds.max_time.0);
+        }
+        sequences.sort_unstable();
+        assert_eq!(sequences, vec![ACCOUNT_SEQ_NUM + 1, ACCOUNT_SEQ_NUM + 2]);
+        let finished_at = Utc::now().timestamp() as u64;
+        for max_time in bounds {
+            assert!(
+                (started_at + 5..=finished_at + 5).contains(&max_time),
+                "submitted maxTime {max_time} is not bounded by the configured timeout"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sponsored_bad_sequence_submission_resynchronizes_allocator() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        let mut next = server.server_next_sequence.lock().await;
+        *next = Some(ACCOUNT_SEQ_NUM + 1);
+        rpc.set_account_seq_num(ACCOUNT_SEQ_NUM + 10);
+        let bad_sequence =
+            stellar_rpc_client::Error::TransactionSubmissionFailed("TxBadSeq".to_string());
+        server
+            .resync_after_submission_error(&bad_sequence, &mut next)
+            .await
+            .expect("resynchronize sequence");
+        assert_eq!(
+            server
+                .next_server_sequence(&mut next)
+                .await
+                .expect("resynced sequence"),
+            ACCOUNT_SEQ_NUM + 11
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

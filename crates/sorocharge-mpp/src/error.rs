@@ -273,6 +273,8 @@ pub enum MppError {
     /// This is distinct from [`MppError::RpcFailed`], which reports an RPC
     /// call that returned an error before its deadline.
     RpcTimeout { method: String },
+    /// The fee-paying account's sequence number cannot be incremented.
+    SequenceNumberOverflow,
     /// The pushed transaction hash has already been consumed (replay).
     ///
     /// Returned by `settle_push_mode` in `server.rs` when the caller's replay
@@ -307,8 +309,10 @@ pub enum MppError {
     ///
     /// Returned by `settle_pull_mode` in `server.rs` when RPC transaction
     /// submission or polling fails, or when the final on-chain transaction status
-    /// is not `"SUCCESS"`. All call sites execute strictly after all verification
-    /// checks have passed.
+    /// is not `"SUCCESS"`. Sponsored transactions carry a `maxTime` derived
+    /// from the configured RPC timeout, so a failed result does not guarantee
+    /// that the transaction cannot still land before that deadline; it cannot
+    /// land after `maxTime` has passed.
     /// Audited for issue #308; no mismatch found.
     SettlementFailed { reason: String },
 }
@@ -393,6 +397,12 @@ impl fmt::Display for MppError {
             Self::RpcFailed { reason } => write!(f, "Stellar RPC call failed: {reason}"),
             Self::RpcTimeout { method } => {
                 write!(f, "Stellar RPC call {method} timed out")
+            }
+            Self::SequenceNumberOverflow => {
+                write!(
+                    f,
+                    "fee-paying account sequence number cannot be incremented"
+                )
             }
             Self::HashAlreadyConsumed => write!(f, "transaction hash has already been consumed"),
             Self::ChallengeHMACMismatch => write!(

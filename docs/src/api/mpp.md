@@ -178,6 +178,7 @@ For what each variant usually means in practice and what to check first, see
 | `ServerAddressConflict` | In sponsored pull mode, the server's own address is the transfer's `from` or the auth entry's credential address. |
 | `RpcFailed { reason }` | A Stellar RPC call failed. |
 | `RpcTimeout { method }` | A Stellar RPC call exceeded its configured deadline. |
+| `SequenceNumberOverflow` | The fee-paying account's sequence number cannot be incremented. |
 | `HashAlreadyConsumed` | A push-mode hash was already settled once. |
 | `VerificationFailed { reason }` | The credential failed a verification check. |
-| `SettlementFailed { reason }` | Verified, but on-chain submission failed. |
+| `SettlementFailed { reason }` | Verified, but on-chain submission failed. A sponsored transaction may still land before its `timeBounds.maxTime`; it cannot land after that bound expires. |
