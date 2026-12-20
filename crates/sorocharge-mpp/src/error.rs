@@ -1,6 +1,6 @@
 use core::fmt;
 
-use sorocharge_signer::SorochargeError;
+use sorocharge_signer::{Address, SorochargeError};
 
 /// Every failure `sorocharge-mpp` can produce, on either the client or
 /// server side. Each variant names one specific, actionable failure — no
@@ -92,6 +92,28 @@ pub enum MppError {
     /// whether the current timestamp has passed the challenge's `expires` field.
     /// No mismatch found.
     ChallengeExpired,
+    /// The simulated transaction fee (plus inclusion buffer) exceeds the
+    /// client's configured ceiling.  The payer should not sign this
+    /// credential; the resource server may be buggy or malicious.
+    FeeExceedsCeiling {
+        fee_stroops: i64,
+        ceiling_stroops: i64,
+    },
+    /// The transaction amount exceeds the payer's configured maximum.
+    AmountExceedsMax {
+        requested: i128,
+        maximum: i128,
+    },
+    /// The transaction's asset contract is not in the payer's currency allowlist.
+    CurrencyNotAllowed {
+        asset: Address,
+        allowed: Vec<Address>,
+    },
+    /// The transaction's recipient is not in the payer's recipient allowlist.
+    RecipientNotAllowed {
+        recipient: Address,
+        allowed: Vec<Address>,
+    },
     /// `sorocharge-signer` returned an error that this crate passes through
     /// unchanged, via `From<SorochargeError>` or the fallback arm in
     /// `network::caip2_for_passphrase`.
@@ -262,6 +284,30 @@ impl fmt::Display for MppError {
             }
             Self::UnsupportedNetwork { network } => write!(f, "unsupported network: {network}"),
             Self::ChallengeExpired => write!(f, "challenge has expired"),
+            Self::FeeExceedsCeiling { fee_stroops, ceiling_stroops } => {
+                write!(
+                    f,
+                    "fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
+                )
+            }
+            Self::AmountExceedsMax { requested, maximum } => {
+                write!(
+                    f,
+                    "amount {requested} exceeds maximum {maximum}"
+                )
+            }
+            Self::CurrencyNotAllowed { asset, allowed } => {
+                write!(
+                    f,
+                    "currency {asset} not allowed, allowed: {:#?}", allowed
+                )
+            }
+            Self::RecipientNotAllowed { recipient, allowed } => {
+                write!(
+                    f,
+                    "recipient {recipient} not allowed, allowed: {:#?}", allowed
+                )
+            }
             Self::Signing(e) => write!(f, "signing failed: {e}"),
             Self::XdrEncodingFailed { reason } => write!(f, "XDR encoding failed: {reason}"),
             Self::XdrDecodingFailed { reason } => write!(f, "XDR decoding failed: {reason}"),
