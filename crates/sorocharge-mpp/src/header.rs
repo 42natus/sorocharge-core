@@ -13,32 +13,88 @@ use std::collections::BTreeMap;
 use crate::error::MppError;
 
 /// Splits `s` on `sep`, treating any run between two `"` characters as
-/// opaque. This is a deliberate simplification of RFC 9110's full
-/// `quoted-string` grammar (no backslash-escape unescaping): every value
-/// this protocol actually carries — challenge ids, realms, base64url
-/// blobs, RFC 3339 timestamps — contains neither a comma nor an embedded
-/// quote, so the simplification never encounters the cases it can't
-/// handle.
+/// opaque. Handles RFC 9110 quoted-pair escapes (`\"` and `\\`) so that
+/// escaped quotes and backslashes within quoted strings do not interfere
+/// with the split position.
 fn split_respecting_quotes(s: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
     let mut start = 0;
-    for (i, c) in s.char_indices() {
+    let mut escape_next = false;
+
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+
+    while i < n {
+        let c = chars[i];
+
+        if escape_next {
+            // This character is escaped (preceded by `\}); it does not toggle
+            // the quote state. Just consume it and reset the flag.
+            escape_next = false;
+            i += 1;
+            continue;
+        }
+
+        if c == '\\' {
+            // Mark the next character as escaped.
+            escape_next = true;
+            i += 1;
+            continue;
+        }
+
         if c == '"' {
             in_quotes = !in_quotes;
         } else if c == sep && !in_quotes {
             parts.push(&s[start..i]);
             start = i + 1;
         }
+
+        i += 1;
     }
+
     parts.push(&s[start..]);
     parts
 }
 
+/// Unescape a value that was quoted per RFC 9110: strip the outer double‑quote
+/// pair and turn `\"` into `"` and `\\` into `\`.
 fn unquote(value: &str) -> String {
     let value = value.trim();
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        value[1..value.len() - 1].to_string()
+        let mut result = String::with_capacity(value.len() - 2);
+        let chars: Vec<char> = value[1..value.len() - 1].chars().collect();
+        let n = chars.len();
+        let mut i = 0;
+
+        while i < n {
+            let c = chars[i];
+            if c == '\\' && i + 1 < n {
+                let next = chars[i + 1];
+                match next {
+                    '"' => {
+                        result.push('"');
+                        i += 2;
+                    }
+                    '\\' => {
+                        result.push('\\');
+                        i += 2;
+                    }
+                    _ => {
+                        // Keep the backslash and the following character as-is;
+                        // this handles edge cases gracefully.
+                        result.push('\\');
+                        result.push(next);
+                        i += 2;
+                    }
+                }
+            } else {
+                result.push(c);
+                i += 1;
+            }
+        }
+        result
     } else {
         value.to_string()
     }
@@ -76,21 +132,54 @@ pub(crate) fn parse_payment_auth_params(
     Ok(params)
 }
 
+/// Escapes a value for use inside an RFC 9110 `quoted-string`.
+///
+/// Per RFC 9110 section 3.2.6, a `quoted-string` may contain:
+/// - VCHAR (any printable ASCII except `"` and `\`)
+/// - RWS (space `%x20`, tab `%x09`)
+/// - Escaped characters: `\"` (double-quote) and `\\` (backslash)
+///
+/// Control characters (0x00-0x1F, 0x7F) are rejected since they must not
+/// appear unescaped in a quoted-string.
+fn escape_quoted_string(value: &str) -> Result<String, MppError> {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('\"', "\\\"");
+    // Check for control characters that cannot appear in a quoted-string.
+    // We scan the original value; any byte < 0x20 or == 0x7F is invalid.
+    for byte in value.as_bytes() {
+        if *byte < 0x20 || *byte == 0x7F {
+            return Err(MppError::InvalidChallenge {
+                reason: format!(
+                    "control character in quoted-string value: `{value}`"
+                ),
+            });
+        }
+    }
+    Ok(escaped)
+}
+
 /// Builds a `WWW-Authenticate: Payment ...` header value for a `"stellar"`
 /// `"charge"` challenge.
+///
+/// Values for `id`, `realm`, and `expires` are escaped per RFC 9110 so that
+/// characters like `"` and `\` do not break the header syntax.
 pub(crate) fn build_www_authenticate_header(
     id: &str,
     realm: &str,
     request_b64: &str,
     expires: Option<&str>,
-) -> String {
+) -> Result<String, MppError> {
+    let escaped_id = escape_quoted_string(id)?;
+    let escaped_realm = escape_quoted_string(realm)?;
     let mut header = format!(
-        "Payment id=\"{id}\", realm=\"{realm}\", method=\"stellar\", intent=\"charge\", request=\"{request_b64}\""
+        "Payment id=\"{escaped_id}\", realm=\"{escaped_realm}\", method=\"stellar\", intent=\"charge\", request=\"{request_b64}\""
     );
     if let Some(expires) = expires {
-        header.push_str(&format!(", expires=\"{expires}\""));
+        let escaped_expires = escape_quoted_string(expires)?;
+        header.push_str(&format!(", expires=\"{escaped_expires}\""));
     }
-    header
+    Ok(header)
 }
 
 /// Encodes `value` per the spec's requirement for the `request` param and

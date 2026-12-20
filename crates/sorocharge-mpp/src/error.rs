@@ -120,6 +120,13 @@ pub enum MppError {
     /// whether the current timestamp has passed the challenge's `expires` field.
     /// No mismatch found.
     ChallengeExpired,
+    /// The `expires` field in a `WWW-Authenticate: Payment` challenge or
+    /// credential could not be parsed as a valid RFC 3339 date.
+    ///
+    /// This variant ensures callers can distinguish a malformed `expires`
+    /// from an absent one (which falls back to the default) from an explicitly
+    /// expired one.
+    MalformedExpires { reason: String },
     /// `sorocharge-signer` returned an error that this crate passes through
     /// unchanged, via `From<SorochargeError>` or the fallback arm in
     /// `network::caip2_for_passphrase`.
@@ -253,6 +260,19 @@ pub enum MppError {
     /// store indicates that the submitted transaction hash was previously consumed.
     /// Audited for issue #306; no mismatch found.
     HashAlreadyConsumed,
+    /// The credential's HMAC-bound challenge ID does not match the recomputed HMAC
+    /// from the echoed challenge parameters. This indicates either the challenge
+    /// parameters were altered or the wrong server key was used.
+    ChallengeHMACMismatch,
+    /// The credential's echoed challenge `id` does not match the challenge ID the
+    /// server issued. See issue #428.
+    ChallengeIDMismatch,
+    /// The credential's echoed challenge `realm` does not match the realm the
+    /// server issued. See issue #428.
+    ChallengeRealmMismatch,
+    /// The credential's echoed challenge `expires` does not match the expiry the
+    /// server issued, or the challenge has expired. See issue #428.
+    ChallengeExpiresMismatch,
     /// A verification check failed: structural or signature validation of the
     /// credential, transfer parameters (recipient, amount, asset), time bounds,
     /// simulation effects, or server fee ceiling constraints.
@@ -302,6 +322,7 @@ impl fmt::Display for MppError {
             }
             Self::UnsupportedNetwork { network } => write!(f, "unsupported network: {network}"),
             Self::ChallengeExpired => write!(f, "challenge has expired"),
+            Self::MalformedExpires { reason } => write!(f, "malformed expires: {reason}"),
             Self::Signing(e) => write!(f, "signing failed: {e}"),
             Self::XdrEncodingFailed { reason } => write!(f, "XDR encoding failed: {reason}"),
             Self::XdrDecodingFailed { reason } => write!(f, "XDR decoding failed: {reason}"),
@@ -326,6 +347,10 @@ impl fmt::Display for MppError {
                 write!(f, "Stellar RPC call {method} timed out")
             }
             Self::HashAlreadyConsumed => write!(f, "transaction hash has already been consumed"),
+            Self::ChallengeHMACMismatch => write!(f, "challenge HMAC mismatch: echoed parameters do not match the bound challenge"),
+            Self::ChallengeIDMismatch => write!(f, "challenge ID mismatch: echoed id does not match issued challenge"),
+            Self::ChallengeRealmMismatch => write!(f, "challenge realm mismatch: echoed realm does not match issued challenge"),
+            Self::ChallengeExpiresMismatch => write!(f, "challenge expires mismatch: echoed expires does not match issued challenge"),
             Self::VerificationFailed { reason } => write!(f, "verification failed: {reason}"),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
         }
