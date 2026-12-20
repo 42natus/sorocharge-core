@@ -27,6 +27,32 @@ fn parse_expires(expires: Option<&str>) -> DateTime<Utc> {
         .unwrap_or_else(|| Utc::now() + chrono::Duration::seconds(DEFAULT_CHALLENGE_EXPIRY_SECONDS))
 }
 
+/// Finds a `Payment` challenge with `method="stellar"` and `intent="charge"`
+/// among zero or more `WWW-Authenticate` headers. Returns the first matching
+/// challenge's parsed params, or an appropriate error.
+pub(crate) fn find_payment_challenge(
+    www_authenticate_headers: &[reqwest::header::HeaderValue],
+) -> Result<BTreeMap<String, String>, MppError> {
+    for header_val in www_authenticate_headers {
+        let header_str = match header_val.to_str() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        // RFC 9110: compare case-insensitively; only process Payment schemes
+        if !header_str.to_lowercase().starts_with("payment") {
+            continue;
+        }
+        let params = crate::header::parse_payment_auth_params(header_str)?;
+        // Check for the required method and intent
+        if params.get("method") == Some(&"stellar".to_string())
+            && params.get("intent") == Some(&"charge".to_string())
+        {
+            return Ok(params);
+        }
+    }
+    Err(MppError::MissingChallenge)
+}
+
 /// Retries an HTTP GET request with bounded backoff for transient failures.
 ///
 /// Thin wrapper around [`sorocharge_signer::retry_get`] that translates the
@@ -262,15 +288,11 @@ impl<'a> MppClient<'a> {
             });
         }
 
-        let www_authenticate = first
+        let www_authenticate: Vec<_> = first
             .headers()
-            .get(reqwest::header::WWW_AUTHENTICATE)
-            .ok_or(MppError::MissingChallenge)?
-            .to_str()
-            .map_err(|e| MppError::InvalidChallenge {
-                reason: e.to_string(),
-            })?;
-        let params = crate::header::parse_payment_auth_params(www_authenticate)?;
+            .get_all(reqwest::header::WWW_AUTHENTICATE)
+            .collect();
+        let params = crate::header::find_payment_challenge(&www_authenticate)?;
 
         let id = params
             .get("id")
@@ -683,7 +705,8 @@ mod tests {
             "test.example",
             &invalid_request_b64,
             Some(&expires_in(300)),
-        );
+        )
+        .expect("build_www_authenticate_header must succeed for well-typed input in this test");
 
         // Create a mock server that returns this specific challenge
         let mock_router = axum::Router::new().route(
@@ -1000,7 +1023,8 @@ mod tests {
             "test.example",
             &request_b64,
             Some(&expires_in(300)),
-        );
+        )
+        .expect("build_www_authenticate_header must succeed for well-typed input in this test");
 
         // Create a mock server that returns this challenge
         let mock_router = axum::Router::new().route(
