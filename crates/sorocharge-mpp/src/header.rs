@@ -21,26 +21,17 @@ fn split_respecting_quotes(s: &str, sep: char) -> Vec<&str> {
     let mut in_quotes = false;
     let mut start = 0;
     let mut escape_next = false;
-
-    let chars: Vec<char> = s.chars().collect();
-    let n = chars.len();
-    let mut i = 0;
-
-    while i < n {
-        let c = chars[i];
-
+    for (i, c) in s.char_indices() {
         if escape_next {
             // This character is escaped (preceded by `\}); it does not toggle
-            // the quote state. Just consume it and reset the flag.
+            // the quote state. Just reset the flag.
             escape_next = false;
-            i += 1;
             continue;
         }
 
         if c == '\\' {
             // Mark the next character as escaped.
             escape_next = true;
-            i += 1;
             continue;
         }
 
@@ -50,8 +41,6 @@ fn split_respecting_quotes(s: &str, sep: char) -> Vec<&str> {
             parts.push(&s[start..i]);
             start = i + 1;
         }
-
-        i += 1;
     }
 
     parts.push(&s[start..]);
@@ -103,9 +92,7 @@ fn unquote(value: &str) -> String {
 /// Parses a `WWW-Authenticate` (or credential) header's `Payment
 /// auth-param-list` into a `key -> value` map, with `quoted-string` values
 /// unquoted.
-pub(crate) fn parse_payment_auth_params(
-    header_value: &str,
-) -> Result<BTreeMap<String, String>, MppError> {
+pub fn parse_payment_auth_params(header_value: &str) -> Result<BTreeMap<String, String>, MppError> {
     let rest = header_value.trim();
     let rest = rest
         .strip_prefix("Payment")
@@ -142,17 +129,14 @@ pub(crate) fn parse_payment_auth_params(
 /// Control characters (0x00-0x1F, 0x7F) are rejected since they must not
 /// appear unescaped in a quoted-string.
 fn escape_quoted_string(value: &str) -> Result<String, MppError> {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('\"', "\\\"");
-    // Check for control characters that cannot appear in a quoted-string.
-    // We scan the original value; any byte < 0x20 or == 0x7F is invalid.
+    let escaped = value.replace('\\', "\\\\").replace('\"', "\\\"");
+    // The crate emits the ASCII subset of RFC 9110 quoted-strings. Reject
+    // controls and non-ASCII bytes rather than silently producing a header
+    // that HTTP parsers may reinterpret.
     for byte in value.as_bytes() {
-        if *byte < 0x20 || *byte == 0x7F {
+        if !(0x20..=0x7e).contains(byte) {
             return Err(MppError::InvalidChallenge {
-                reason: format!(
-                    "control character in quoted-string value: `{value}`"
-                ),
+                reason: format!("unsupported character in quoted-string value: `{value}`"),
             });
         }
     }
@@ -164,7 +148,7 @@ fn escape_quoted_string(value: &str) -> Result<String, MppError> {
 ///
 /// Values for `id`, `realm`, and `expires` are escaped per RFC 9110 so that
 /// characters like `"` and `\` do not break the header syntax.
-pub(crate) fn build_www_authenticate_header(
+pub fn build_www_authenticate_header(
     id: &str,
     realm: &str,
     request_b64: &str,
@@ -202,9 +186,31 @@ pub(crate) fn decode_base64url_json<T: DeserializeOwned>(encoded: &str) -> Resul
     serde_json::from_slice(&bytes).map_err(|e| format!("JSON decode failed: {e}"))
 }
 
+/// Finds the first Stellar charge challenge among one or more header values.
+pub(crate) fn find_payment_challenge(
+    headers: &[reqwest::header::HeaderValue],
+) -> Result<BTreeMap<String, String>, MppError> {
+    for header in headers {
+        let Ok(header) = header.to_str() else {
+            continue;
+        };
+        if !header
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("payment")
+        {
+            continue;
+        }
+        let params = parse_payment_auth_params(header)?;
+        return Ok(params);
+    }
+    Err(MppError::MissingChallenge)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     /// Verbatim (line-folding joined, as an HTTP client would hand it to
     /// us) from `draft-httpauth-payment-01`'s "Example Challenge".
@@ -237,7 +243,8 @@ mod tests {
             "api.example.com",
             "eyJhbW91bnQiOiIxMDAwIn0",
             Some("2025-01-15T12:05:00Z"),
-        );
+        )
+        .unwrap();
         let params = parse_payment_auth_params(&header).unwrap();
         assert_eq!(params.get("id").unwrap(), "abc123");
         assert_eq!(params.get("realm").unwrap(), "api.example.com");
@@ -274,5 +281,34 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("JSON decode failed"));
+    }
+
+    proptest! {
+        #[test]
+        fn challenge_header_round_trips_ascii_quoted_string_values(
+            id in "[ -~]{0,64}",
+            realm in "[ -~]{0,64}",
+            expires in "[ -~]{0,64}",
+        ) {
+            let request = "eyJhbW91bnQiOiIxMDAwIn0";
+            let header = match build_www_authenticate_header(&id, &realm, request, Some(&expires)) {
+                Ok(header) => header,
+                Err(_) => {
+                    prop_assert!(id.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+                        || realm.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+                        || expires.bytes().any(|byte| byte < 0x20 || byte == 0x7f));
+                    return Ok(());
+                }
+            };
+            let params = parse_payment_auth_params(&header).unwrap();
+            prop_assert_eq!(params.get("id").map(String::as_str), Some(id.as_str()));
+            prop_assert_eq!(params.get("realm").map(String::as_str), Some(realm.as_str()));
+            prop_assert_eq!(params.get("expires").map(String::as_str), Some(expires.as_str()));
+        }
+    }
+
+    #[test]
+    fn builder_rejects_non_ascii_quoted_string_values() {
+        assert!(build_www_authenticate_header("réalm", "api.example", "request", None).is_err());
     }
 }

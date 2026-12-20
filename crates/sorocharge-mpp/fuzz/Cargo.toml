@@ -31,4 +31,16 @@ name = "parse_payment_transaction"
 path = "fuzz_targets/parse_payment_transaction.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "parse_payment_auth_params"
+path = "fuzz_targets/parse_payment_auth_params.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "roundtrip_payment_challenge"
+path = "fuzz_targets/roundtrip_payment_challenge.rs"
+test = false
+doc = false
 bench = false
