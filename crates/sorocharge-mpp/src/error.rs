@@ -128,10 +128,7 @@ pub enum MppError {
         ceiling_stroops: i64,
     },
     /// The transaction amount exceeds the payer's configured maximum.
-    AmountExceedsMax {
-        requested: i128,
-        maximum: i128,
-    },
+    AmountExceedsMax { requested: i128, maximum: i128 },
     /// The transaction's asset contract is not in the payer's currency allowlist.
     CurrencyNotAllowed {
         asset: Address,
@@ -344,28 +341,26 @@ impl fmt::Display for MppError {
             }
             Self::UnsupportedNetwork { network } => write!(f, "unsupported network: {network}"),
             Self::ChallengeExpired => write!(f, "challenge has expired"),
-            Self::FeeExceedsCeiling { fee_stroops, ceiling_stroops } => {
+            Self::FeeExceedsCeiling {
+                fee_stroops,
+                ceiling_stroops,
+            } => {
                 write!(
                     f,
                     "fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
                 )
             }
             Self::AmountExceedsMax { requested, maximum } => {
-                write!(
-                    f,
-                    "amount {requested} exceeds maximum {maximum}"
-                )
+                write!(f, "amount {requested} exceeds maximum {maximum}")
             }
             Self::CurrencyNotAllowed { asset, allowed } => {
-                write!(
-                    f,
-                    "currency {asset} not allowed, allowed: {:#?}", allowed
-                )
+                write!(f, "currency {asset} not allowed, allowed: {:#?}", allowed)
             }
             Self::RecipientNotAllowed { recipient, allowed } => {
                 write!(
                     f,
-                    "recipient {recipient} not allowed, allowed: {:#?}", allowed
+                    "recipient {recipient} not allowed, allowed: {:#?}",
+                    allowed
                 )
             }
             Self::MalformedExpires { reason } => write!(f, "malformed expires: {reason}"),
@@ -393,10 +388,22 @@ impl fmt::Display for MppError {
                 write!(f, "Stellar RPC call {method} timed out")
             }
             Self::HashAlreadyConsumed => write!(f, "transaction hash has already been consumed"),
-            Self::ChallengeHMACMismatch => write!(f, "challenge HMAC mismatch: echoed parameters do not match the bound challenge"),
-            Self::ChallengeIDMismatch => write!(f, "challenge ID mismatch: echoed id does not match issued challenge"),
-            Self::ChallengeRealmMismatch => write!(f, "challenge realm mismatch: echoed realm does not match issued challenge"),
-            Self::ChallengeExpiresMismatch => write!(f, "challenge expires mismatch: echoed expires does not match issued challenge"),
+            Self::ChallengeHMACMismatch => write!(
+                f,
+                "challenge HMAC mismatch: echoed parameters do not match the bound challenge"
+            ),
+            Self::ChallengeIDMismatch => write!(
+                f,
+                "challenge ID mismatch: echoed id does not match issued challenge"
+            ),
+            Self::ChallengeRealmMismatch => write!(
+                f,
+                "challenge realm mismatch: echoed realm does not match issued challenge"
+            ),
+            Self::ChallengeExpiresMismatch => write!(
+                f,
+                "challenge expires mismatch: echoed expires does not match issued challenge"
+            ),
             Self::VerificationFailed { reason } => write!(f, "verification failed: {reason}"),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
         }

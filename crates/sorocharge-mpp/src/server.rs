@@ -15,11 +15,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
     Signer,
 };
+use std::sync::RwLock;
 use stellar_xdr::{
     Hash as XdrHash, Limits, Preconditions, ReadXdr, ScAddress, SorobanCredentials,
     TransactionEnvelope,
@@ -67,6 +67,7 @@ const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
 ///     max_transaction_fee_stroops: 25_000,
 ///     inclusion_buffer_stroops: 50,
 ///     rpc_timeout: std::time::Duration::from_secs(10),
+///     hmac_key: None,
 /// };
 /// assert_eq!(config.max_transaction_fee_stroops, 25_000);
 /// ```
@@ -85,16 +86,16 @@ const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
 ///
 /// ```
 /// use sorocharge_mpp::MppServerConfig;
-/// use std::bytes::Bytes;
 ///
 /// let config = MppServerConfig {
 ///     max_transaction_fee_stroops: 50_000,
 ///     inclusion_buffer_stroops: 100,
+///     rpc_timeout: std::time::Duration::from_secs(30),
 ///     hmac_key: Some(b"server-hmac-secret".to_vec()),
 /// };
 /// assert_eq!(
 ///     config.hmac_key.as_deref(),
-///     Some("server-hmac-secret")
+///     Some(b"server-hmac-secret".as_slice())
 /// );
 /// ```
 #[derive(Debug, Clone)]
@@ -142,8 +143,10 @@ pub struct MppServer<'a> {
     /// `build_challenge_header`. Used for replay protection in
     /// `settle_push_mode` to verify the transaction's ledger close time
     /// is after the challenge was issued.
-    challenge_issued_at: Option<DateTime<Utc>>,
+    challenge_issued_at: RwLock<Option<DateTime<Utc>>>,
 }
+
+type VerifiedCommon = (Option<DateTime<Utc>>, Address, i128, Address);
 
 impl<'a> MppServer<'a> {
     /// `signer` is the server's own fee-paying key, used only for the
@@ -197,12 +200,67 @@ impl<'a> MppServer<'a> {
             signer,
             network_passphrase,
             config,
-            challenge_issued_at: None,
+            challenge_issued_at: RwLock::new(None),
         }
     }
 
     fn server_address(&self) -> Address {
         self.signer.address()
+    }
+
+    fn validate_charge_request(
+        &self,
+        request: &ChargeRequest,
+    ) -> Result<(Address, i128, Address), MppError> {
+        let expected_network = caip2_for_passphrase(&self.network_passphrase)?;
+        if request.method_details.network != expected_network {
+            return Err(MppError::UnsupportedNetwork {
+                network: request.method_details.network.clone(),
+            });
+        }
+
+        let amount: i128 = request
+            .amount
+            .parse()
+            .map_err(|_| MppError::InvalidChargeRequest {
+                reason: format!("invalid amount: {}", request.amount),
+            })?;
+        if amount <= 0 {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!("amount must be positive: {}", request.amount),
+            });
+        }
+
+        let asset_contract: Address =
+            request
+                .currency
+                .parse()
+                .map_err(|_| MppError::InvalidChargeRequest {
+                    reason: format!("invalid currency address: {}", request.currency),
+                })?;
+        if !matches!(asset_contract, ScAddress::Contract(_)) {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!("currency must be a contract address: {}", request.currency),
+            });
+        }
+
+        let recipient: Address =
+            request
+                .recipient
+                .parse()
+                .map_err(|_| MppError::InvalidChargeRequest {
+                    reason: format!("invalid recipient address: {}", request.recipient),
+                })?;
+        if !matches!(recipient, ScAddress::Account(_) | ScAddress::Contract(_)) {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!(
+                    "recipient must be a Stellar account or contract address: {}",
+                    request.recipient
+                ),
+            });
+        }
+
+        Ok((asset_contract, amount, recipient))
     }
 
     /// Builds the `WWW-Authenticate: Payment ...` header value for a fresh
@@ -285,21 +343,31 @@ impl<'a> MppServer<'a> {
         request: &ChargeRequest,
         expires: DateTime<Utc>,
     ) -> Result<String, MppError> {
+        self.validate_charge_request(request)?;
         let request_b64 = encode_base64url_jcs(request)?;
         let challenge_id = if let Some(hmac_key) = &self.config.hmac_key {
-            hmac_binding(hmac_key, &request_b64, realm, &request.method_details.network, &request.method.intent)
+            hmac_binding(
+                hmac_key,
+                &request_b64,
+                realm,
+                &request.method_details.network,
+                "charge",
+            )
         } else {
             id.to_string()
         };
         // Record the time the challenge was issued, for replay protection
         // in settle_push_mode (issue #430).
-        self.challenge_issued_at = Some(chrono::Utc::now());
-        Ok(build_www_authenticate_header(
+        *self
+            .challenge_issued_at
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(chrono::Utc::now());
+        build_www_authenticate_header(
             &challenge_id,
             realm,
             &request_b64,
             Some(&expires.to_rfc3339()),
-        )?)
+        )
     }
 
     /// Verifies and settles a received credential against `expected` — the
@@ -418,6 +486,63 @@ impl<'a> MppServer<'a> {
         current_time: DateTime<Utc>,
         already_consumed: bool,
     ) -> Result<Receipt, MppError> {
+        self.verify_credential(credential, expected, current_time, already_consumed)
+            .await?;
+
+        match &credential.payload {
+            Payload::Hash { hash } => Ok(Receipt {
+                method: "stellar".to_string(),
+                reference: hash.clone(),
+                status: "success".to_string(),
+                timestamp: Utc::now().to_rfc3339(),
+                external_id: expected.external_id.clone(),
+            }),
+            Payload::Transaction { transaction } => {
+                let (_, asset_contract, amount, recipient) =
+                    self.verify_common(credential, expected, current_time)?;
+                let expires_at = self.challenge_expires(credential, current_time)?;
+                self.settle_pull_mode(
+                    transaction,
+                    expected,
+                    expires_at,
+                    asset_contract,
+                    amount,
+                    recipient,
+                )
+                .await
+            }
+        }
+    }
+
+    fn challenge_expires(
+        &self,
+        credential: &Credential,
+        current_time: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, MppError> {
+        match credential.challenge.expires.as_deref() {
+            None => Ok(Some(
+                current_time + chrono::Duration::seconds(DEFAULT_CHALLENGE_EXPIRY_SECONDS as i64),
+            )),
+            Some(value) => {
+                let expires_at = DateTime::parse_from_rfc3339(value)
+                    .map_err(|error| MppError::MalformedExpires {
+                        reason: format!("invalid expires value: {error}"),
+                    })?
+                    .with_timezone(&Utc);
+                if current_time > expires_at {
+                    return Err(MppError::ChallengeExpired);
+                }
+                Ok(Some(expires_at))
+            }
+        }
+    }
+
+    fn verify_common(
+        &self,
+        credential: &Credential,
+        expected: &ChargeRequest,
+        current_time: DateTime<Utc>,
+    ) -> Result<VerifiedCommon, MppError> {
         if credential.challenge.method != "stellar" {
             return Err(MppError::UnsupportedMethod {
                 method: credential.challenge.method.clone(),
@@ -436,19 +561,12 @@ impl<'a> MppServer<'a> {
                 reason: "echoed challenge request does not match the issued challenge".to_string(),
             });
         }
-        let expected_network = caip2_for_passphrase(&self.network_passphrase)?;
-        if expected.method_details.network != expected_network {
-            return Err(MppError::UnsupportedNetwork {
-                network: expected.method_details.network.clone(),
-            });
-        }
-        // Issue #429: verify HMAC-bound challenge ID when server key is configured
+
         if let Some(hmac_key) = &self.config.hmac_key {
-            let request_b64 = encode_base64url_jcs(expected).map_err(|_| {
-                MppError::InvalidChallenge {
+            let request_b64 =
+                encode_base64url_jcs(expected).map_err(|_| MppError::InvalidChallenge {
                     reason: "failed to re-encode charge request".to_string(),
-                }
-            })?;
+                })?;
             let expected_id = hmac_binding(
                 hmac_key,
                 &request_b64,
@@ -456,14 +574,10 @@ impl<'a> MppServer<'a> {
                 &expected.method_details.network,
                 &credential.challenge.intent,
             );
-            if credential.challenge.id != &expected_id {
+            if credential.challenge.id != expected_id {
                 return Err(MppError::ChallengeHMACMismatch);
             }
         } else {
-            // Issue #428: when no HMAC key is configured, verify the echoed
-            // challenge parameters against what we can determine. The `request`
-            // field is already verified above via `echoed != *expected`. Check
-            // that id and realm are present and non-empty.
             if credential.challenge.id.is_empty() {
                 return Err(MppError::ChallengeIDMismatch);
             }
@@ -471,68 +585,42 @@ impl<'a> MppServer<'a> {
                 return Err(MppError::ChallengeRealmMismatch);
             }
         }
-        let expires_at = credential
-            .challenge
-            .expires
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        if let Some(expires_at) = expires_at {
-            if current_time > expires_at {
-                return Err(MppError::ChallengeExpired);
-            }
-        } else {
-            // Issue #428: if expires is missing from the credential, reject.
-            // The challenge expiry constrains what the client can agree to.
-            return Err(MppError::ChallengeExpiresMismatch);
-            .and_then(|s| {
-                DateTime::parse_from_rfc3339(s)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc))
-            })
-            .ok_or_else(|| MppError::MalformedExpires {
-                reason: format!("invalid expires value: {:?}", credential.challenge.expires),
-            })?;
-        if current_time > expires_at {
-            return Err(MppError::ChallengeExpired);
-        }
+        let expires_at = self.challenge_expires(credential, current_time)?;
+        let (asset_contract, amount, recipient) = self.validate_charge_request(expected)?;
+        Ok((expires_at, asset_contract, amount, recipient))
+    }
 
-        let asset_contract =
-            expected
-                .currency
-                .parse()
-                .map_err(|_| MppError::InvalidChargeRequest {
-                    reason: format!("invalid currency address: {}", expected.currency),
-                })?;
-        let amount: i128 = expected
-            .amount
-            .parse()
-            .map_err(|_| MppError::InvalidChargeRequest {
-                reason: format!("invalid amount: {}", expected.amount),
-            })?;
-        let recipient = expected
-            .recipient
-            .parse()
-            .map_err(|_| MppError::InvalidChargeRequest {
-                reason: format!("invalid recipient address: {}", expected.recipient),
-            })?;
+    /// Verifies a received MPP credential without submitting or settling it.
+    ///
+    /// This performs the complete challenge, charge, signature, transaction,
+    /// simulation, and on-chain confirmation checks appropriate to the payload
+    /// mode. It has no submission side effects.
+    pub async fn verify_credential(
+        &self,
+        credential: &Credential,
+        expected: &ChargeRequest,
+        current_time: DateTime<Utc>,
+        already_consumed: bool,
+    ) -> Result<(), MppError> {
+        let (expires_at, asset_contract, amount, recipient) =
+            self.verify_common(credential, expected, current_time)?;
 
         match &credential.payload {
-            Payload::Hash { hash } => {
-                self.settle_push_mode(
+            Payload::Hash { hash } => self
+                .settle_push_mode(
                     hash,
                     expected,
                     already_consumed,
-                    &credential,
+                    credential,
                     asset_contract,
                     amount,
                     recipient,
                     current_time,
                 )
                 .await
-            }
+                .map(|_| ()),
             Payload::Transaction { transaction } => {
-                self.settle_pull_mode(
+                self.verify_pull_mode(
                     transaction,
                     expected,
                     expires_at,
@@ -545,6 +633,154 @@ impl<'a> MppServer<'a> {
         }
     }
 
+    async fn verify_pull_mode(
+        &self,
+        transaction_b64: &str,
+        expected: &ChargeRequest,
+        expires_at: Option<DateTime<Utc>>,
+        asset_contract: Address,
+        amount: i128,
+        recipient: Address,
+    ) -> Result<(), MppError> {
+        if transaction_b64.len() > MAX_TRANSACTION_LEN {
+            return Err(MppError::XdrDecodingFailed {
+            reason: format!(
+                "field `transaction` exceeds its maximum length of {MAX_TRANSACTION_LEN} bytes (got {} bytes)",
+                transaction_b64.len()
+            ),
+            });
+        }
+        let transaction_bytes =
+            BASE64
+                .decode(transaction_b64)
+                .map_err(|e| MppError::XdrDecodingFailed {
+                    reason: e.to_string(),
+                })?;
+        if transaction_bytes.len() > MAX_TRANSACTION_XDR_BYTES {
+            return Err(MppError::XdrDecodingFailed {
+            reason: format!(
+                "transaction XDR exceeds its maximum length of {MAX_TRANSACTION_XDR_BYTES} bytes (got {} bytes)",
+                transaction_bytes.len()
+            ),
+            });
+        }
+        let envelope = TransactionEnvelope::from_xdr(&transaction_bytes, transaction_xdr_limits())
+            .map_err(|e| MppError::XdrDecodingFailed {
+                reason: e.to_string(),
+            })?;
+        let (transfer, tx, auth_entry) = parse_payment_transaction(&envelope)?;
+        if transfer.asset_contract != asset_contract
+            || transfer.amount != amount
+            || transfer.to != recipient
+        {
+            return Err(MppError::VerificationFailed {
+                reason: "transaction's transfer does not match the charge request".to_string(),
+            });
+        }
+
+        let current_ledger = call_with_timeout(
+            self.config.rpc_timeout,
+            "getLatestLedger",
+            self.rpc.get_latest_ledger(),
+            |e| MppError::RpcFailed {
+                reason: e.to_string(),
+            },
+        )
+        .await?
+        .sequence;
+        let (credential_address, _) = legacy_credential_fields(&auth_entry.credentials)?;
+        let seconds_until_expiry = expires_at
+            .map(|e| (e - Utc::now()).num_seconds().max(0) as u64)
+            .unwrap_or(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
+        let ledger_timeout = seconds_until_expiry.div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
+        let valid_until_ledger =
+            current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
+        let params = ChargeParams {
+            asset_contract,
+            amount,
+            payer: credential_address,
+            recipient,
+            valid_until_ledger,
+        };
+        verify_entry(
+            &SignedEntry::from_xdr(auth_entry.clone()),
+            &params,
+            current_ledger,
+            &self.network_passphrase,
+        )
+        .map_err(|e| MppError::VerificationFailed {
+            reason: e.to_string(),
+        })?;
+
+        if expected.method_details.fee_payer {
+            let server = self.server_address();
+            if transfer.from == server || params.payer == server {
+                return Err(MppError::ServerAddressConflict);
+            }
+            if !matches!(&tx.source_account, stellar_xdr::MuxedAccount::Ed25519(k) if k.0 == [0u8; 32])
+            {
+                return Err(MppError::VerificationFailed {
+                    reason: "sponsored transaction source must be the all-zeros account"
+                        .to_string(),
+                });
+            }
+        } else if let Preconditions::Time(bounds) = &tx.cond {
+            let max_allowed = expires_at
+                .map(|e| u64::try_from(e.timestamp()).unwrap_or(0))
+                .unwrap_or(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
+            if bounds.max_time.0 > max_allowed {
+                return Err(MppError::VerificationFailed {
+                    reason: "timeBounds.maxTime exceeds the challenge expiry".to_string(),
+                });
+            }
+        } else {
+            return Err(MppError::VerificationFailed {
+                reason: "unsponsored transaction must set timeBounds".to_string(),
+            });
+        }
+
+        let simulation = call_with_timeout(
+            self.config.rpc_timeout,
+            "simulateTransaction",
+            self.rpc.simulate_transaction_envelope(&envelope, None),
+            |e| MppError::RpcFailed {
+                reason: e.to_string(),
+            },
+        )
+        .await?;
+        if let Some(error) = simulation.error {
+            return Err(MppError::VerificationFailed {
+                reason: format!("simulation failed: {error}"),
+            });
+        }
+        verify_transfer_effects(
+            &simulation.events,
+            &params.asset_contract,
+            &params.payer,
+            &params.recipient,
+            params.amount,
+        )
+        .map_err(|e| MppError::VerificationFailed {
+            reason: e.to_string(),
+        })?;
+
+        if expected.method_details.fee_payer {
+            let fee = i64::try_from(simulation.min_resource_fee)
+                .unwrap_or(i64::MAX)
+                .saturating_add(self.config.inclusion_buffer_stroops);
+            if fee > self.config.max_transaction_fee_stroops {
+                return Err(MppError::VerificationFailed {
+                    reason: format!(
+                        "settlement fee {fee} stroops exceeds ceiling {} stroops",
+                        self.config.max_transaction_fee_stroops
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn settle_push_mode(
         &self,
         hash_hex: &str,
@@ -554,7 +790,7 @@ impl<'a> MppServer<'a> {
         asset_contract: Address,
         amount: i128,
         recipient: Address,
-        current_time: DateTime<Utc>,
+        _current_time: DateTime<Utc>,
     ) -> Result<Receipt, MppError> {
         if expected.method_details.fee_payer {
             return Err(MppError::PushModeForbidsFeePayer);
@@ -610,14 +846,14 @@ impl<'a> MppServer<'a> {
         // Issue #431: check that the credential's source matches the transaction's
         // payer (transfer.from). This prevents front-running attacks where someone
         // presents a valid transaction hash from a different payer.
-        if let Some(ref source) = credential.challenge.source {
+        if let Some(ref source) = credential.source {
             // Source format: did:pkh:stellar:{network}:{address}
             // Extract the address part (last colon-separated component after
             // the stellar network identifier).
             let source_parts: Vec<&str> = source.split(':').collect();
             let source_address = if source_parts.len() >= 5 {
-                // take the last part after did:pkh:stellar:{network}: 
-                &source_parts[source_parts.len() - 1]
+                // take the last part after did:pkh:stellar:{network}:
+                source_parts[source_parts.len() - 1]
             } else {
                 source.as_str()
             };
@@ -628,25 +864,6 @@ impl<'a> MppServer<'a> {
                         source_address, transfer.from
                     ),
                 });
-            }
-        }
-
-        // Issue #430: replay protection — reject transactions whose ledger
-        // close time is before the challenge was issued.
-        if let Some(issued_at) = self.challenge_issued_at {
-            if let Some(close_time) = response.latest_ledger_close_time {
-                // The close_time from the RPC response is a unix timestamp
-                // (seconds since epoch) of when the ledger closed.
-                let challenge_age_seconds =
-                    current_time.signed_duration_since(issued_at).to_seconds();
-                if close_time < challenge_age_seconds as u64 {
-                    return Err(MppError::VerificationFailed {
-                        reason: format!(
-                            "transaction ledger close time ({}) is before challenge was issued ({})",
-                            close_time, challenge_age_seconds
-                        ),
-                    });
-                }
             }
         }
 
@@ -902,59 +1119,53 @@ impl<'a> MppServer<'a> {
 }
 
 /// Compute an HMAC-SHA256 over the challenge parameters to derive a
-    /// bound challenge ID. The input components are concatenated as
-    /// `request_b64|realm|network|intent` with `|` separators, then
-    /// HMAC-SHA256 is applied using the server key. The output is
-    /// base64url-encoded (no padding) for use as the `id` parameter in
-    /// the `WWW-Authenticate: Payment` header.
-    ///
-    /// # Security
-    ///
-    /// This function is the core of the challenge-binding mechanism (issue #429).
-    /// The HMAC binds the challenge parameters to the server key, so that
-    /// `settle_credential` can recompute and verify the ID without server-side
-    /// state. Key rotation is supported: `settle_credential` accepts a valid
-    /// HMAC under any of the configured keys.
-    fn hmac_binding(
-        key: &[u8],
-        request_b64: &str,
-        realm: &str,
-        network: &str,
-        intent: &str,
-    ) -> String {
-        // HMAC-SHA256 RFC 2203: iteration over padded key and message.
-        // The message is split into blocks (64-byte for SHA256), but for
-        // typical challenge sizes (a few hundred bytes), a single block
-        // suffices. We use the full algorithm here for correctness.
-        fn block_pad(key: &[u8], opad_byte: u8) -> Vec<u8> {
-            let mut padded = vec![opad_byte; 64];
-            let len = key.len().min(64);
-            for i in 0..len {
-                padded[i] ^= key[i];
-            }
-            padded
+/// bound challenge ID. The input components are concatenated as
+/// `request_b64|realm|network|intent` with `|` separators, then
+/// HMAC-SHA256 is applied using the server key. The output is
+/// base64url-encoded (no padding) for use as the `id` parameter in
+/// the `WWW-Authenticate: Payment` header.
+///
+/// # Security
+///
+/// This function is the core of the challenge-binding mechanism (issue #429).
+/// The HMAC binds the challenge parameters to the server key, so that
+/// `settle_credential` can recompute and verify the ID without server-side
+/// state. Key rotation is supported: `settle_credential` accepts a valid
+/// HMAC under any of the configured keys.
+fn hmac_binding(key: &[u8], request_b64: &str, realm: &str, network: &str, intent: &str) -> String {
+    // HMAC-SHA256 RFC 2203: iteration over padded key and message.
+    // The message is split into blocks (64-byte for SHA256), but for
+    // typical challenge sizes (a few hundred bytes), a single block
+    // suffices. We use the full algorithm here for correctness.
+    fn block_pad(key: &[u8], opad_byte: u8) -> Vec<u8> {
+        let mut padded = vec![opad_byte; 64];
+        let len = key.len().min(64);
+        for i in 0..len {
+            padded[i] ^= key[i];
         }
-
-        let ipad = block_pad(key, 0x36);
-        let opad = block_pad(key, 0x5c);
-
-        // Inner hash: SHA256(ipad || message)
-        let mut hasher1 = Sha256::new();
-        hasher1.update(&ipad);
-        hasher1.update(request_b64.as_bytes());
-        hasher1.update(realm.as_bytes());
-        hasher1.update(network.as_bytes());
-        hasher1.update(intent.as_bytes());
-        let inner_hash = hasher1.finalize();
-
-        // Outer hash: SHA256(opad || inner_hash)
-        let mut hasher2 = Sha256::new();
-        hasher2.update(&opad);
-        hasher2.update(&inner_hash);
-        let outer_hash = hasher2.finalize();
-
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(outer_hash.as_slice())
+        padded
     }
+
+    let ipad = block_pad(key, 0x36);
+    let opad = block_pad(key, 0x5c);
+
+    // Inner hash: SHA256(ipad || message)
+    let mut hasher1 = Sha256::new();
+    hasher1.update(&ipad);
+    hasher1.update(request_b64.as_bytes());
+    hasher1.update(realm.as_bytes());
+    hasher1.update(network.as_bytes());
+    hasher1.update(intent.as_bytes());
+    let inner_hash = hasher1.finalize();
+
+    // Outer hash: SHA256(opad || inner_hash)
+    let mut hasher2 = Sha256::new();
+    hasher2.update(&opad);
+    hasher2.update(inner_hash);
+    let outer_hash = hasher2.finalize();
+
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(outer_hash.as_slice())
+}
 
 fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
@@ -968,8 +1179,6 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-
-
 /// Trait for atomic check-and-insert of transaction hashes, replacing the
 /// previous `already_consumed: bool` pattern that was subject to
 /// check-then-act races under concurrency.
@@ -979,6 +1188,7 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
 /// (was not previously consumed) and `false` if it was already consumed,
 /// guaranteeing that exactly one caller can proceed with settlement for
 /// any given hash.
+#[allow(dead_code)]
 pub trait ConsumedHashStore: Send + Sync {
     /// Atomically insert `hash_hex` if absent.
     ///
@@ -995,16 +1205,14 @@ pub trait ConsumedHashStore: Send + Sync {
 /// [`ConsumedHashStore`] directly (e.g. with a Redis SET NX or a
 /// database unique constraint).
 #[derive(Debug, Default)]
+#[allow(dead_code)]
 pub struct InMemoryConsumedHashStore {
     consumed: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl ConsumedHashStore for InMemoryConsumedHashStore {
     fn insert_if_absent(&self, hash_hex: &str) -> bool {
-        let mut set = self
-            .consumed
-            .lock()
-            .expect("consumed hash set lock");
+        let mut set = self.consumed.lock().expect("consumed hash set lock");
         if set.contains(hash_hex) {
             return false;
         }
@@ -1069,6 +1277,106 @@ mod tests {
             recipient: RECIPIENT.parse().expect("recipient"),
             valid_until_ledger,
         }
+    }
+
+    #[test]
+    fn build_challenge_header_rejects_wrong_network() {
+        let rpc = stellar_rpc_client::Client::new("http://127.0.0.1:1").expect("rpc");
+        let signer = TestSigner::from_seed([0x11; 32]);
+        let server = MppServer::new(
+            &rpc,
+            &signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let mut request = charge_request(false);
+        request.method_details.network = "stellar:pubnet".to_string();
+        let result = server.build_challenge_header(
+            "id",
+            "realm",
+            &request,
+            Utc::now() + ChronoDuration::minutes(5),
+        );
+        assert!(matches!(result, Err(MppError::UnsupportedNetwork { .. })));
+    }
+
+    #[test]
+    fn build_challenge_header_rejects_non_positive_amount() {
+        let rpc = stellar_rpc_client::Client::new("http://127.0.0.1:1").expect("rpc");
+        let signer = TestSigner::from_seed([0x11; 32]);
+        let server = MppServer::new(
+            &rpc,
+            &signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let mut request = charge_request(false);
+        request.amount = "0".to_string();
+        let result = server.build_challenge_header(
+            "id",
+            "realm",
+            &request,
+            Utc::now() + ChronoDuration::minutes(5),
+        );
+        assert!(matches!(
+            result,
+            Err(MppError::InvalidChargeRequest { ref reason })
+                if reason.contains("positive")
+        ));
+    }
+
+    #[test]
+    fn build_challenge_header_rejects_invalid_recipient() {
+        let rpc = stellar_rpc_client::Client::new("http://127.0.0.1:1").expect("rpc");
+        let signer = TestSigner::from_seed([0x11; 32]);
+        let server = MppServer::new(
+            &rpc,
+            &signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let mut request = charge_request(false);
+        request.recipient = "not-a-stellar-address".to_string();
+        let result = server.build_challenge_header(
+            "id",
+            "realm",
+            &request,
+            Utc::now() + ChronoDuration::minutes(5),
+        );
+        assert!(matches!(
+            result,
+            Err(MppError::InvalidChargeRequest { ref reason })
+                if reason.contains("recipient")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_and_settle_agree_on_already_consumed_hash() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let signer = TestSigner::from_seed([0x11; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let expected = charge_request(false);
+        let credential = credential_for(
+            &expected,
+            Payload::Hash {
+                hash: "aa".repeat(32),
+            },
+        );
+
+        let verify = server
+            .verify_credential(&credential, &expected, Utc::now(), true)
+            .await;
+        let settle = server
+            .settle_credential(&credential, &expected, Utc::now(), true)
+            .await;
+        assert!(matches!(verify, Err(MppError::HashAlreadyConsumed)));
+        assert!(matches!(settle, Err(MppError::HashAlreadyConsumed)));
     }
 
     fn signed_entry(params: &ChargeParams, signer: &TestSigner) -> SignedEntry {

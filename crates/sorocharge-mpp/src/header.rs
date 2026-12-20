@@ -142,17 +142,13 @@ pub(crate) fn parse_payment_auth_params(
 /// Control characters (0x00-0x1F, 0x7F) are rejected since they must not
 /// appear unescaped in a quoted-string.
 fn escape_quoted_string(value: &str) -> Result<String, MppError> {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('\"', "\\\"");
+    let escaped = value.replace('\\', "\\\\").replace('\"', "\\\"");
     // Check for control characters that cannot appear in a quoted-string.
     // We scan the original value; any byte < 0x20 or == 0x7F is invalid.
     for byte in value.as_bytes() {
         if *byte < 0x20 || *byte == 0x7F {
             return Err(MppError::InvalidChallenge {
-                reason: format!(
-                    "control character in quoted-string value: `{value}`"
-                ),
+                reason: format!("control character in quoted-string value: `{value}`"),
             });
         }
     }
@@ -205,6 +201,127 @@ pub(crate) fn decode_base64url_json<T: DeserializeOwned>(encoded: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Fixture {
+        #[allow(dead_code)]
+        #[serde(rename = "referencePackage")]
+        reference_package: String,
+        #[allow(dead_code)]
+        #[serde(rename = "referenceVersion")]
+        reference_version: String,
+        encoded: String,
+        #[serde(default)]
+        request: String,
+    }
+
+    fn fixture(name: &str) -> Fixture {
+        let path = format!(
+            "{}/../../tests/golden_vectors/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = std::fs::read(path).expect("MPP golden fixture must exist");
+        serde_json::from_slice(&bytes).expect("MPP golden fixture must be valid JSON")
+    }
+
+    #[test]
+    fn mpp_challenge_and_request_match_reference_fixture() {
+        let fixture = fixture("mpp_challenge.json");
+        assert_eq!(fixture.reference_package, "@stellar/mpp");
+        assert_eq!(fixture.reference_version, "0.7.1");
+
+        let request = crate::types::ChargeRequest {
+            amount: "42000000".to_string(),
+            currency: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH".to_string(),
+            recipient: "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N".to_string(),
+            description: Some("API access fee".to_string()),
+            external_id: Some("order-42".to_string()),
+            method_details: crate::types::MethodDetails {
+                network: "stellar:testnet".to_string(),
+                fee_payer: false,
+            },
+        };
+        let request_b64 = encode_base64url_jcs(&request).expect("encode request");
+        assert_eq!(request_b64, fixture.request);
+
+        let header = build_www_authenticate_header(
+            "kM9xPqWvT2nJrHsY4aDfEb",
+            "api.example.com",
+            &fixture.request,
+            Some("2026-12-20T18:18:25Z"),
+        )
+        .expect("build challenge");
+        assert_eq!(header, fixture.encoded);
+    }
+
+    #[test]
+    fn mpp_pull_push_credentials_match_reference_fixtures() {
+        let request = crate::types::ChargeRequest {
+            amount: "42000000".to_string(),
+            currency: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH".to_string(),
+            recipient: "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N".to_string(),
+            description: Some("API access fee".to_string()),
+            external_id: Some("order-42".to_string()),
+            method_details: crate::types::MethodDetails {
+                network: "stellar:testnet".to_string(),
+                fee_payer: false,
+            },
+        };
+        let request_b64 = encode_base64url_jcs(&request).expect("encode request");
+        let challenge = crate::types::Challenge {
+            id: "kM9xPqWvT2nJrHsY4aDfEb".to_string(),
+            realm: "api.example.com".to_string(),
+            method: "stellar".to_string(),
+            intent: "charge".to_string(),
+            request: request_b64,
+            description: None,
+            opaque: None,
+            digest: None,
+            expires: Some("2026-12-20T18:18:25Z".to_string()),
+            header: None,
+        };
+        let source =
+            "did:pkh:stellar:testnet:GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N";
+
+        let pull = crate::types::Credential {
+            challenge: challenge.clone(),
+            payload: crate::types::Payload::Transaction {
+                transaction: "AAAAAgAAAABfixture".to_string(),
+            },
+            source: Some(source.to_string()),
+        };
+        let pull_b64 = encode_base64url_jcs(&pull).expect("encode pull credential");
+        let pull_fixture = fixture("mpp_pull_credential.json");
+        assert_eq!(format!("Payment {pull_b64}"), pull_fixture.encoded);
+
+        let push = crate::types::Credential {
+            challenge,
+            payload: crate::types::Payload::Hash {
+                hash: "a1b2c3d4e5f6789012345678901234567890123456789012345678901234abcd"
+                    .to_string(),
+            },
+            source: Some(source.to_string()),
+        };
+        let push_b64 = encode_base64url_jcs(&push).expect("encode push credential");
+        let push_fixture = fixture("mpp_push_credential.json");
+        assert_eq!(format!("Payment {push_b64}"), push_fixture.encoded);
+    }
+
+    #[test]
+    fn mpp_receipt_matches_reference_fixture() {
+        let receipt = crate::types::Receipt {
+            method: "stellar".to_string(),
+            reference: "a1b2c3d4e5f6789012345678901234567890123456789012345678901234abcd"
+                .to_string(),
+            status: "success".to_string(),
+            timestamp: "2026-12-20T18:18:25Z".to_string(),
+            external_id: Some("order-42".to_string()),
+        };
+        let encoded = encode_base64url_jcs(&receipt).expect("encode receipt");
+        let fixture = fixture("mpp_receipt.json");
+        assert_eq!(encoded, fixture.encoded);
+    }
 
     /// Verbatim (line-folding joined, as an HTTP client would hand it to
     /// us) from `draft-httpauth-payment-01`'s "Example Challenge".
@@ -237,7 +354,8 @@ mod tests {
             "api.example.com",
             "eyJhbW91bnQiOiIxMDAwIn0",
             Some("2025-01-15T12:05:00Z"),
-        );
+        )
+        .unwrap();
         let params = parse_payment_auth_params(&header).unwrap();
         assert_eq!(params.get("id").unwrap(), "abc123");
         assert_eq!(params.get("realm").unwrap(), "api.example.com");

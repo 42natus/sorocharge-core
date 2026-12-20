@@ -21,7 +21,7 @@ mod types;
 #[cfg(test)]
 mod test_util;
 
-pub use client::{MppClient, MppResponse};
+pub use client::{MppClient, MppPaymentMode, MppResponse};
 pub use error::{MppError, MppResponseSnapshot};
 pub use server::{MppServer, MppServerConfig};
 pub use types::{
