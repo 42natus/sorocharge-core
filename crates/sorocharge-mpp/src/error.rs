@@ -114,6 +114,13 @@ pub enum MppError {
         recipient: Address,
         allowed: Vec<Address>,
     },
+    /// The `expires` field in a `WWW-Authenticate: Payment` challenge or
+    /// credential could not be parsed as a valid RFC 3339 date.
+    ///
+    /// This variant ensures callers can distinguish a malformed `expires`
+    /// from an absent one (which falls back to the default) from an explicitly
+    /// expired one.
+    MalformedExpires { reason: String },
     /// `sorocharge-signer` returned an error that this crate passes through
     /// unchanged, via `From<SorochargeError>` or the fallback arm in
     /// `network::caip2_for_passphrase`.
@@ -308,6 +315,7 @@ impl fmt::Display for MppError {
                     "recipient {recipient} not allowed, allowed: {:#?}", allowed
                 )
             }
+            Self::MalformedExpires { reason } => write!(f, "malformed expires: {reason}"),
             Self::Signing(e) => write!(f, "signing failed: {e}"),
             Self::XdrEncodingFailed { reason } => write!(f, "XDR encoding failed: {reason}"),
             Self::XdrDecodingFailed { reason } => write!(f, "XDR decoding failed: {reason}"),

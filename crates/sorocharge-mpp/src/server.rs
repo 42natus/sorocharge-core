@@ -236,7 +236,7 @@ impl<'a> MppServer<'a> {
             realm,
             &request_b64,
             Some(&expires.to_rfc3339()),
-        ))
+        )?)
     }
 
     /// Verifies and settles a received credential against `expected` — the
@@ -383,12 +383,16 @@ impl<'a> MppServer<'a> {
             .challenge
             .expires
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        if let Some(expires_at) = expires_at {
-            if current_time > expires_at {
-                return Err(MppError::ChallengeExpired);
-            }
+            .and_then(|s| {
+                DateTime::parse_from_rfc3339(s)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc))
+            })
+            .ok_or_else(|| MppError::MalformedExpires {
+                reason: format!("invalid expires value: {:?}", credential.challenge.expires),
+            })?;
+        if current_time > expires_at {
+            return Err(MppError::ChallengeExpired);
         }
 
         let asset_contract =
