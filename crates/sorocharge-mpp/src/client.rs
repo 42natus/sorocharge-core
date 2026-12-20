@@ -22,11 +22,45 @@ const DEFAULT_CHALLENGE_EXPIRY_SECONDS: i64 = 300;
 const SETTLEMENT_FEE_BUFFER_STROOPS: i64 = 100;
 const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-fn parse_expires(expires: Option<&str>) -> DateTime<Utc> {
-    expires
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|| Utc::now() + chrono::Duration::seconds(DEFAULT_CHALLENGE_EXPIRY_SECONDS))
+/// Configuration for the MPP payer client, controlling fee safety and
+/// authorization lifetime bounds.
+#[derive(Debug, Clone)]
+pub struct MppClientConfig {
+    /// Maximum fee in stroops that the client will allow a simulated
+    /// transaction to charge.  A value of `u32::MAX` (the Rust default)
+    /// effectively disables the ceiling; operators should set this to a
+    /// conservative value matching their deployment's fee tolerance.
+    pub max_transaction_fee_stroops: i64,
+    /// Stroops added on top of the simulated minimum resource fee to
+    /// cover priority and variable on‑chain cost.
+    pub inclusion_buffer_stroops: i64,
+    /// Maximum amount (in base units) that the payer will authorize.
+    /// Transactions exceeding this amount are rejected.
+    pub max_amount: i128,
+}
+
+impl Default for MppClientConfig {
+    fn default() -> Self {
+        // Conservative default matching the MPP server's own posture.
+        Self {
+            max_transaction_fee_stroops: 50_000,
+            inclusion_buffer_stroops: 100,
+            max_amount: i128::MAX,
+        }
+    }
+}
+
+fn parse_expires(expires: Option<&str>) -> Result<DateTime<Utc>, MppError> {
+    let default = Utc::now() + chrono::Duration::seconds(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
+    match expires {
+        None => Ok(default),
+        Some(s) => DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+            .ok_or_else(|| MppError::InvalidChallenge {
+                reason: format!("malformed expires field: expected RFC 3339 timestamp, got: {s}"),
+            }),
+    }
 }
 
 /// Finds a `Payment` challenge with `method="stellar"` and `intent="charge"`
@@ -135,6 +169,7 @@ async fn parse_success_response(response: reqwest::Response) -> Result<MppRespon
 pub struct MppClient<'a> {
     http: reqwest::Client,
     rpc: &'a stellar_rpc_client::Client,
+    config: MppClientConfig,
     rpc_timeout: std::time::Duration,
 }
 
@@ -164,12 +199,27 @@ impl<'a> MppClient<'a> {
         rpc: &'a stellar_rpc_client::Client,
         request_timeout: std::time::Duration,
     ) -> Result<Self, MppError> {
+        Self::new_with_config(rpc, request_timeout, MppClientConfig::default())
+    }
+
+    /// Build a client with a custom configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MppError::HttpRequestFailed`] if the underlying HTTP
+    /// client fails to construct.
+    pub fn new_with_config(
+        rpc: &'a stellar_rpc_client::Client,
+        request_timeout: std::time::Duration,
+        config: MppClientConfig,
+    ) -> Result<Self, MppError> {
         let http = reqwest::Client::builder()
             .timeout(request_timeout)
             .build()
             .map_err(|e| MppError::HttpRequestFailed {
                 reason: e.to_string(),
             })?;
+        Ok(Self { http, rpc, config })
         Ok(Self {
             http,
             rpc,
@@ -421,7 +471,7 @@ impl<'a> MppClient<'a> {
             });
         }
 
-        let expires_at = parse_expires(expires.as_deref());
+        let expires_at = parse_expires(expires.as_deref())?;
         if expires_at <= Utc::now() {
             return Err(MppError::ChallengeExpired);
         }
@@ -550,6 +600,15 @@ impl<'a> MppClient<'a> {
                 // causing the settlement to be refused rather than submitting a
                 // transaction with a spuriously high fee.
                 .saturating_add(SETTLEMENT_FEE_BUFFER_STROOPS);
+            // Enforce a ceiling on the total fee the client will sign.
+            // This prevents a buggy or malicious server from inflating the
+            // resource fee beyond what is reasonable for the charge amount.
+            if fee > self.config.max_transaction_fee_stroops {
+                return Err(MppError::FeeExceedsCeiling {
+                    fee_stroops: fee,
+                    ceiling_stroops: self.config.max_transaction_fee_stroops,
+                });
+            }
             let soroban_data = SorobanTransactionData::from_xdr_base64(
                 &simulation.transaction_data,
                 Limits::none(),

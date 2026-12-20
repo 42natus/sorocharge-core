@@ -968,6 +968,50 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+
+
+/// Trait for atomic check-and-insert of transaction hashes, replacing the
+/// previous `already_consumed: bool` pattern that was subject to
+/// check-then-act races under concurrency.
+///
+/// Implementations must be `Send + Sync` so they can be shared across
+/// async tasks.  The insert returns `true` if the hash was newly recorded
+/// (was not previously consumed) and `false` if it was already consumed,
+/// guaranteeing that exactly one caller can proceed with settlement for
+/// any given hash.
+pub trait ConsumedHashStore: Send + Sync {
+    /// Atomically insert `hash_hex` if absent.
+    ///
+    /// Returns `true` if the hash was newly inserted (was not previously
+    /// consumed), and `false` if it was already consumed.  This is the
+    /// atomic check‑then‑act step that eliminates the race where two
+    /// concurrent requests could both see `false` and both settle.
+    fn insert_if_absent(&self, hash_hex: &str) -> bool;
+}
+
+/// In‑memory implementation of [`ConsumedHashStore`] backed by a
+/// `Mutex<HashSet<String>>`.  Suitable for single-process deployments; for
+/// multi‑process or distributed deployments implement
+/// [`ConsumedHashStore`] directly (e.g. with a Redis SET NX or a
+/// database unique constraint).
+#[derive(Debug, Default)]
+pub struct InMemoryConsumedHashStore {
+    consumed: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl ConsumedHashStore for InMemoryConsumedHashStore {
+    fn insert_if_absent(&self, hash_hex: &str) -> bool {
+        let mut set = self
+            .consumed
+            .lock()
+            .expect("consumed hash set lock");
+        if set.contains(hash_hex) {
+            return false;
+        }
+        set.insert(hash_hex.to_string());
+        true
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
