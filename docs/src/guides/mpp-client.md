@@ -29,13 +29,19 @@ let response = client
     .await?;
 
 assert_eq!(response.status(), 200);
+if let Some(receipt) = &response.receipt {
+    println!("settled transaction: {}", receipt.reference);
+}
 ```
 
 `get_with_payment` decodes whichever `WWW-Authenticate: Payment` challenge comes back,
 checks the method is `"stellar"` and the intent is `"charge"`, builds and signs a charge
 entry, and retries in whichever header the challenge selected (`Authorization` by default,
-or `Payment-Authorization` if the challenge asked for that). It always uses the legacy
-credential type — this spec never mentions `AddressV2`.
+or `Payment-Authorization` if the challenge asked for that). The returned `MppResponse`
+contains the original HTTP response and a decoded `Payment-Receipt` when present. Its HTTP
+and RPC calls have explicit deadlines; RPC calls default to 30 seconds and can be adjusted
+with `with_rpc_timeout`. It always uses the legacy credential type — this spec never
+mentions `AddressV2`.
 
 ## Sponsored vs. unsponsored
 
@@ -68,3 +74,7 @@ See the [API reference](../api/mpp.md#mpperror) for the full list. As a payer yo
 likely to see: `MissingChallenge` / `InvalidChallenge` (no challenge, or one that doesn't
 parse), `UnsupportedMethod` / `UnsupportedIntent` (not `"stellar"`/`"charge"` — you've
 pointed this client at something else), `ChallengeExpired`, and anything from `Signing`.
+
+`UnexpectedStatusAfterPayment` means the credential was sent and the payment may have
+settled. Do not retry payment blindly; confirm settlement first. A malformed receipt is
+reported as `InvalidReceipt`, which retains the original response status, headers, and body.

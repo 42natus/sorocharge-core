@@ -2,6 +2,20 @@ use core::fmt;
 
 use sorocharge_signer::SorochargeError;
 
+/// HTTP response data retained when a response cannot be interpreted as a
+/// payment receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MppResponseSnapshot {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response headers received from the resource server.
+    pub headers: reqwest::header::HeaderMap,
+    /// Response body bytes, if they could be read.
+    pub body: Option<Vec<u8>>,
+    /// Why the body could not be read, if the transport failed while reading it.
+    pub body_read_error: Option<String>,
+}
+
 /// Every failure `sorocharge-mpp` can produce, on either the client or
 /// server side. Each variant names one specific, actionable failure — no
 /// bare `String` or `anyhow::Error` at this boundary, and no catch-all.
@@ -19,17 +33,31 @@ pub enum MppError {
     /// without it and the caller's remedy (check the HTTP/TLS environment)
     /// is the same.
     HttpRequestFailed { reason: String },
-    /// The resource responded with neither `402` nor `200`.
+    /// The initial, unpaid request responded with neither `402` nor `200`.
     ///
-    /// Audited return sites, all in `get_with_payment` in `client.rs`:
-    /// - The initial request, when its status is neither `200` nor `402`
-    ///   (5xx after retries, or any other status). Matches this description.
-    /// - The paid retry, when its status is anything other than `200`. This
-    ///   is a deliberate fold-in: a second `402` there means the server
-    ///   rejected the credential, and it is reported with that status
-    ///   rather than restarting the payment flow, so the client never pays
-    ///   twice for one request.
+    /// A signed credential has not yet been built or sent when this is
+    /// returned. Non-200 responses after the credential is sent use
+    /// [`MppError::UnexpectedStatusAfterPayment`] instead.
     UnexpectedStatus { status: u16 },
+    /// The paid retry responded with something other than `200`.
+    ///
+    /// The credential has already been sent, so the payment may have settled
+    /// even when the response is an error (including `402`). Callers must not
+    /// blindly retry payment without first confirming settlement. Any JSON
+    /// problem details in the response are retained in `problem`.
+    UnexpectedStatusAfterPayment {
+        status: u16,
+        problem: Option<serde_json::Value>,
+    },
+    /// A successful response carried a malformed `Payment-Receipt` header.
+    ///
+    /// The HTTP response status, headers, and body are retained so callers
+    /// can inspect the successful response despite the receipt decoding
+    /// failure.
+    InvalidReceipt {
+        reason: String,
+        response: Box<MppResponseSnapshot>,
+    },
     /// A `402` response carried no `WWW-Authenticate: Payment` challenge.
     ///
     /// Audited: the only return site is `get_with_payment` in `client.rs`,
@@ -221,6 +249,11 @@ pub enum MppError {
     /// validation or other non-RPC failure is folded into this variant.
     /// No mismatch found.
     RpcFailed { reason: String },
+    /// A Stellar RPC call exceeded its configured per-call timeout.
+    ///
+    /// This is distinct from [`MppError::RpcFailed`], which reports an RPC
+    /// call that returned an error before its deadline.
+    RpcTimeout { method: String },
     /// The pushed transaction hash has already been consumed (replay).
     ///
     /// Returned by `settle_push_mode` in `server.rs` when the caller's replay
@@ -268,6 +301,13 @@ impl fmt::Display for MppError {
             Self::UnexpectedStatus { status } => {
                 write!(f, "unexpected HTTP status {status} (expected 402 or 200)")
             }
+            Self::UnexpectedStatusAfterPayment { status, .. } => write!(
+                f,
+                "unexpected HTTP status {status} after payment; payment may have settled"
+            ),
+            Self::InvalidReceipt { reason, .. } => {
+                write!(f, "invalid Payment-Receipt header: {reason}")
+            }
             Self::MissingChallenge => {
                 write!(
                     f,
@@ -303,6 +343,9 @@ impl fmt::Display for MppError {
                 "server's own address appears as the payer of a sponsored transaction"
             ),
             Self::RpcFailed { reason } => write!(f, "Stellar RPC call failed: {reason}"),
+            Self::RpcTimeout { method } => {
+                write!(f, "Stellar RPC call {method} timed out")
+            }
             Self::HashAlreadyConsumed => write!(f, "transaction hash has already been consumed"),
             Self::ChallengeHMACMismatch => write!(f, "challenge HMAC mismatch: echoed parameters do not match the bound challenge"),
             Self::ChallengeIDMismatch => write!(f, "challenge ID mismatch: echoed id does not match issued challenge"),

@@ -13,14 +13,26 @@ impl<'a> MppClient<'a> {
         request_timeout: std::time::Duration,
     ) -> Result<Self, MppError>;
 
+    pub fn with_rpc_timeout(self, rpc_timeout: std::time::Duration) -> Self;
+
     pub async fn get_with_payment(
         &self,
         url: &str,
         signer: &dyn sorocharge_signer::Signer,
         network_passphrase: &str,
-    ) -> Result<reqwest::Response, MppError>;
+    ) -> Result<MppResponse, MppError>;
 }
 ```
+
+```rust
+pub struct MppResponse {
+    pub response: reqwest::Response,
+    pub receipt: Option<Receipt>,
+}
+```
+
+`MppResponse` contains the original HTTP response and an optional decoded settlement
+receipt. RPC calls default to a 30-second per-call timeout.
 
 See [Paying with MPP](../guides/mpp-client.md).
 
@@ -58,6 +70,7 @@ pub struct MppServerConfig {
     pub max_transaction_fee_stroops: i64,  // default 50_000 — not spec-mandated, this
                                             // crate's own conservative choice
     pub inclusion_buffer_stroops: i64,     // default 100
+    pub rpc_timeout: std::time::Duration,  // per-call deadline, default 30 seconds
 }
 ```
 
@@ -131,6 +144,8 @@ For what each variant usually means in practice and what to check first, see
 |---|---|
 | `HttpRequestFailed { reason }` | The HTTP request itself failed. |
 | `UnexpectedStatus { status }` | Neither `402` nor `200`. |
+| `UnexpectedStatusAfterPayment { status, problem }` | Paid retry was not `200`; payment may have settled. |
+| `InvalidReceipt { reason, response }` | Malformed receipt; response status, headers, and body are retained. |
 | `MissingChallenge` | No `WWW-Authenticate: Payment` on a `402`. |
 | `InvalidChallenge { reason }` | Auth-params didn't parse, or a required one is missing. |
 | `UnsupportedMethod { method }` / `UnsupportedIntent { intent }` | Not `"stellar"` / `"charge"`. |
@@ -145,6 +160,7 @@ For what each variant usually means in practice and what to check first, see
 | `PushModeForbidsFeePayer` | A `type="hash"` credential against a `feePayer: true` challenge. |
 | `ServerAddressConflict` | In sponsored pull mode, the server's own address is the transfer's `from` or the auth entry's credential address. |
 | `RpcFailed { reason }` | A Stellar RPC call failed. |
+| `RpcTimeout { method }` | A Stellar RPC call exceeded its configured deadline. |
 | `HashAlreadyConsumed` | A push-mode hash was already settled once. |
 | `VerificationFailed { reason }` | The credential failed a verification check. |
 | `SettlementFailed { reason }` | Verified, but on-chain submission failed. |

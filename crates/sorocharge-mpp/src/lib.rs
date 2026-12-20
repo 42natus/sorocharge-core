@@ -13,6 +13,7 @@ mod client;
 mod error;
 mod header;
 mod network;
+mod rpc;
 mod server;
 mod tx;
 mod types;
@@ -20,12 +21,12 @@ mod types;
 #[cfg(test)]
 mod test_util;
 
-pub use client::MppClient;
-pub use error::MppError;
+pub use client::{MppClient, MppResponse};
+pub use error::{MppError, MppResponseSnapshot};
 pub use server::{MppServer, MppServerConfig};
 pub use types::{
     Challenge, ChargeRequest, Credential, MethodDetails, Payload, Receipt, MAX_DESCRIPTION_LEN,
-    MAX_REALM_LEN,
+    MAX_REALM_LEN, MAX_TRANSACTION_LEN,
 };
 
 /// Internal wire-format entry points exposed on a public path solely so this
@@ -37,4 +38,12 @@ pub use types::{
 #[doc(hidden)]
 pub mod fuzzing {
     pub use crate::tx::{parse_payment_transaction, TransferArgs};
+
+    /// Maximum raw XDR bytes accepted by the transaction-envelope decoder.
+    pub const MAX_TRANSACTION_XDR_BYTES: usize = crate::types::MAX_TRANSACTION_XDR_BYTES;
+
+    /// Returns the same bounded limits used for transaction settlement.
+    pub fn transaction_envelope_limits() -> stellar_xdr::Limits {
+        crate::types::transaction_xdr_limits()
+    }
 }

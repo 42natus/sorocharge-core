@@ -13,12 +13,14 @@ use stellar_xdr::{
 use crate::error::MppError;
 use crate::header::{decode_base64url_json, encode_base64url_jcs};
 use crate::network::caip2_for_passphrase;
+use crate::rpc::call_with_timeout;
 use crate::tx::{build_sponsored_envelope, build_unsponsored_transaction, sign_transaction};
-use crate::types::{Challenge, ChargeRequest, Credential, Payload};
+use crate::types::{Challenge, ChargeRequest, Credential, Payload, Receipt};
 
 const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 const DEFAULT_CHALLENGE_EXPIRY_SECONDS: i64 = 300;
 const SETTLEMENT_FEE_BUFFER_STROOPS: i64 = 100;
+const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn parse_expires(expires: Option<&str>) -> DateTime<Utc> {
     expires
@@ -66,6 +68,65 @@ async fn retry_get<T: reqwest::IntoUrl + Clone>(
     sorocharge_signer::retry_get(http, url, |reason| MppError::HttpRequestFailed { reason }).await
 }
 
+/// A successful HTTP response from [`MppClient::get_with_payment`], with its
+/// optional decoded MPP settlement receipt.
+#[derive(Debug)]
+pub struct MppResponse {
+    /// The original HTTP response, including its body and headers.
+    pub response: reqwest::Response,
+    /// The decoded `Payment-Receipt`, if the server provided one.
+    pub receipt: Option<Receipt>,
+}
+
+impl MppResponse {
+    /// Returns the original HTTP response status.
+    pub fn status(&self) -> reqwest::StatusCode {
+        self.response.status()
+    }
+
+    /// Consumes the wrapper and reads the original response body as text.
+    pub async fn text(self) -> Result<String, reqwest::Error> {
+        self.response.text().await
+    }
+}
+
+async fn parse_success_response(response: reqwest::Response) -> Result<MppResponse, MppError> {
+    let Some(header) = response.headers().get("payment-receipt").cloned() else {
+        return Ok(MppResponse {
+            response,
+            receipt: None,
+        });
+    };
+
+    let receipt = header
+        .to_str()
+        .map_err(|error| error.to_string())
+        .and_then(decode_base64url_json::<Receipt>);
+    match receipt {
+        Ok(receipt) => Ok(MppResponse {
+            response,
+            receipt: Some(receipt),
+        }),
+        Err(reason) => {
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let (body, body_read_error) = match response.bytes().await {
+                Ok(body) => (Some(body.to_vec()), None),
+                Err(error) => (None, Some(error.to_string())),
+            };
+            Err(MppError::InvalidReceipt {
+                reason,
+                response: Box::new(crate::error::MppResponseSnapshot {
+                    status,
+                    headers,
+                    body,
+                    body_read_error,
+                }),
+            })
+        }
+    }
+}
+
 /// The MPP payer client. Owns a Stellar RPC client because, unlike x402,
 /// the unsponsored flow needs the payer's own account sequence number and a
 /// fee/resource-data simulation before it can build a fully-signed
@@ -74,11 +135,13 @@ async fn retry_get<T: reqwest::IntoUrl + Clone>(
 pub struct MppClient<'a> {
     http: reqwest::Client,
     rpc: &'a stellar_rpc_client::Client,
+    rpc_timeout: std::time::Duration,
 }
 
 impl<'a> MppClient<'a> {
-    /// Build a client around an existing Stellar RPC client. All HTTP
-    /// requests the client makes are bounded by `request_timeout`.
+    /// Build a client around an existing Stellar RPC client. HTTP requests
+    /// are bounded by `request_timeout`; each RPC call defaults to a
+    /// 30-second deadline, adjustable with [`MppClient::with_rpc_timeout`].
     ///
     /// # Examples
     ///
@@ -107,7 +170,21 @@ impl<'a> MppClient<'a> {
             .map_err(|e| MppError::HttpRequestFailed {
                 reason: e.to_string(),
             })?;
-        Ok(Self { http, rpc })
+        Ok(Self {
+            http,
+            rpc,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
+        })
+    }
+
+    /// Sets the deadline applied independently to every Stellar RPC call.
+    ///
+    /// The default is 30 seconds; this can be lowered for request handlers
+    /// with tighter latency budgets or raised for slower RPC providers.
+    #[must_use]
+    pub fn with_rpc_timeout(mut self, rpc_timeout: std::time::Duration) -> Self {
+        self.rpc_timeout = rpc_timeout;
+        self
     }
 
     /// Performs the full MPP client flow against `url`: `GET`, decode the
@@ -268,11 +345,11 @@ impl<'a> MppClient<'a> {
         url: &str,
         signer: &dyn Signer,
         network_passphrase: &str,
-    ) -> Result<reqwest::Response, MppError> {
+    ) -> Result<MppResponse, MppError> {
         let first = retry_get(&self.http, url).await?;
 
         if first.status() == reqwest::StatusCode::OK {
-            return Ok(first);
+            return parse_success_response(first).await;
         }
         if first.status() == reqwest::StatusCode::PAYMENT_REQUIRED {
             // Protocol-level 402: continue with challenge handling below.
@@ -349,14 +426,16 @@ impl<'a> MppClient<'a> {
             return Err(MppError::ChallengeExpired);
         }
 
-        let current_ledger = self
-            .rpc
-            .get_latest_ledger()
-            .await
-            .map_err(|e| MppError::RpcFailed {
-                reason: e.to_string(),
-            })?
-            .sequence;
+        let current_ledger = call_with_timeout(
+            self.rpc_timeout,
+            "getLatestLedger",
+            self.rpc.get_latest_ledger(),
+            |error| MppError::RpcFailed {
+                reason: error.to_string(),
+            },
+        )
+        .await?
+        .sequence;
         let seconds_until_expiry = (expires_at - Utc::now()).num_seconds().max(0) as u64;
         // Half the spec's allowance. The server re-derives its bound from its own
         // clock and the live ledger; if ledgers close slower than the 5s default,
@@ -419,13 +498,15 @@ impl<'a> MppClient<'a> {
                     reason: "payer must be an Ed25519 account for unsponsored payments".to_string(),
                 });
             };
-            let account = self
-                .rpc
-                .get_account(&params_.payer.to_string())
-                .await
-                .map_err(|e| MppError::RpcFailed {
-                    reason: e.to_string(),
-                })?;
+            let account = call_with_timeout(
+                self.rpc_timeout,
+                "getAccount",
+                self.rpc.get_account(&params_.payer.to_string()),
+                |error| MppError::RpcFailed {
+                    reason: error.to_string(),
+                },
+            )
+            .await?;
             let next_seq = stellar_xdr::SequenceNumber(account.seq_num.0 + 1);
             let max_time_unix = u64::try_from(expires_at.timestamp()).unwrap_or(0);
 
@@ -443,13 +524,16 @@ impl<'a> MppClient<'a> {
                     tx: draft_tx,
                     signatures: Default::default(),
                 });
-            let simulation = self
-                .rpc
-                .simulate_transaction_envelope(&draft_envelope, None)
-                .await
-                .map_err(|e| MppError::RpcFailed {
-                    reason: e.to_string(),
-                })?;
+            let simulation = call_with_timeout(
+                self.rpc_timeout,
+                "simulateTransaction",
+                self.rpc
+                    .simulate_transaction_envelope(&draft_envelope, None),
+                |error| MppError::RpcFailed {
+                    reason: error.to_string(),
+                },
+            )
+            .await?;
             if let Some(error) = simulation.error {
                 return Err(MppError::VerificationFailed {
                     reason: format!("simulation failed: {error}"),
@@ -540,11 +624,15 @@ impl<'a> MppClient<'a> {
             })?;
 
         if second.status() != reqwest::StatusCode::OK {
-            return Err(MppError::UnexpectedStatus {
-                status: second.status().as_u16(),
-            });
+            let status = second.status().as_u16();
+            let problem = second
+                .bytes()
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok());
+            return Err(MppError::UnexpectedStatusAfterPayment { status, problem });
         }
-        Ok(second)
+        parse_success_response(second).await
     }
 }
 
@@ -607,6 +695,7 @@ mod tests {
             .await
             .expect("payment flow");
         assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.receipt, None);
         assert_eq!(resource.request_count(), 2);
 
         let TransactionEnvelope::Tx(v1) = transaction_from(&resource.captured_credential()) else {
@@ -621,6 +710,137 @@ mod tests {
         assert_eq!(v1.tx.fee, 0);
         // The sponsored path never needs the payer's account or a simulation.
         assert_eq!(rpc.methods(), vec!["getLatestLedger"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn payment_flow_decodes_payment_receipt_header() {
+        let receipt = Receipt {
+            method: "stellar".to_string(),
+            reference: "ab".repeat(32),
+            status: "success".to_string(),
+            timestamp: "2026-12-20T16:00:00Z".to_string(),
+            external_id: Some("order-123".to_string()),
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "payment-receipt",
+            axum::http::HeaderValue::from_str(&encode_base64url_jcs(&receipt).expect("encode"))
+                .expect("header value"),
+        );
+        let resource = MockResource::spawn_with_paid_response(
+            charge_request(true),
+            Some(expires_in(300)),
+            axum::http::StatusCode::OK,
+            headers,
+            "paid\n".to_string(),
+        )
+        .await;
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let response = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await
+            .expect("payment flow");
+
+        assert_eq!(response.receipt, Some(receipt));
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn malformed_payment_receipt_retains_the_http_response() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "payment-receipt",
+            axum::http::HeaderValue::from_static("not-base64"),
+        );
+        let resource = MockResource::spawn_with_paid_response(
+            charge_request(true),
+            Some(expires_in(300)),
+            axum::http::StatusCode::OK,
+            headers,
+            "paid body".to_string(),
+        )
+        .await;
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(MppError::InvalidReceipt { ref response, .. })
+                    if response.status == 200
+                        && response.body.as_deref() == Some(b"paid body")
+                        && response.headers.get("payment-receipt").is_some()
+            ),
+            "expected InvalidReceipt with the original response, got {result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paid_retry_500_returns_status_after_payment_and_problem_details() {
+        assert_paid_retry_status_is_distinct(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "origin server failed",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paid_retry_402_returns_status_after_payment_and_problem_details() {
+        assert_paid_retry_status_is_distinct(
+            axum::http::StatusCode::PAYMENT_REQUIRED,
+            "credential rejected",
+        )
+        .await;
+    }
+
+    async fn assert_paid_retry_status_is_distinct(status: axum::http::StatusCode, detail: &str) {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/problem+json"),
+        );
+        let problem = serde_json::json!({
+            "title": "Payment failed",
+            "detail": detail,
+        });
+        let resource = MockResource::spawn_with_paid_response(
+            charge_request(true),
+            Some(expires_in(300)),
+            status,
+            headers,
+            problem.to_string(),
+        )
+        .await;
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(MppError::UnexpectedStatusAfterPayment {
+                    status: actual_status,
+                    problem: Some(ref actual_problem),
+                }) if actual_status == status.as_u16() && actual_problem == &problem
+            ),
+            "expected payment-aware status error with problem details, got {result:?}"
+        );
+        assert_eq!(resource.request_count(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -644,6 +864,33 @@ mod tests {
             "expected Signing error, got {result:?}"
         );
         assert_eq!(resource.request_count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_timeout_bounds_client_calls() {
+        let resource = MockResource::spawn(charge_request(true), Some(expires_in(300))).await;
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        rpc.set_method_delay("getLatestLedger", Duration::from_secs(2));
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5))
+            .expect("client")
+            .with_rpc_timeout(Duration::from_millis(25));
+        let signer = TestSigner::from_seed([0x44; 32]);
+        let started = std::time::Instant::now();
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await;
+
+        assert!(
+            matches!(result, Err(MppError::RpcTimeout { ref method }) if method == "getLatestLedger"),
+            "expected RPC timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "RPC timeout did not bound the client call: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

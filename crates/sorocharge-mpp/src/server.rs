@@ -11,6 +11,8 @@
 //! whatever store they already run) and hand it to
 //! [`MppServer::settle_credential`] alongside the received credential.
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -26,10 +28,15 @@ use stellar_xdr::{
 use crate::error::MppError;
 use crate::header::{build_www_authenticate_header, encode_base64url_jcs};
 use crate::network::caip2_for_passphrase;
+use crate::rpc::call_with_timeout;
 use crate::tx::{parse_payment_transaction, rebuild_for_settlement, sign_transaction};
-use crate::types::{ChargeRequest, Credential, Payload, Receipt};
+use crate::types::{
+    transaction_xdr_limits, ChargeRequest, Credential, Payload, Receipt, MAX_TRANSACTION_LEN,
+    MAX_TRANSACTION_XDR_BYTES,
+};
 
 const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
+const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Fallback challenge validity when `expires` is absent, matching the
 /// spec's own DEFAULT_CHALLENGE_EXPIRY.
 const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
@@ -59,6 +66,7 @@ const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
 /// let config = MppServerConfig {
 ///     max_transaction_fee_stroops: 25_000,
 ///     inclusion_buffer_stroops: 50,
+///     rpc_timeout: std::time::Duration::from_secs(10),
 /// };
 /// assert_eq!(config.max_transaction_fee_stroops, 25_000);
 /// ```
@@ -93,6 +101,8 @@ const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
 pub struct MppServerConfig {
     pub max_transaction_fee_stroops: i64,
     pub inclusion_buffer_stroops: i64,
+    /// Per-call deadline for every Stellar RPC request. Defaults to 30 seconds.
+    pub rpc_timeout: std::time::Duration,
     /// Optional HMAC-SHA256 key for binding challenge IDs to challenge
     /// parameters. When set, `build_challenge_header` derives the `id` from
     /// HMAC(challenge_params, hmac_key) rather than using the caller-supplied
@@ -108,6 +118,7 @@ impl Default for MppServerConfig {
         Self {
             max_transaction_fee_stroops: 50_000,
             inclusion_buffer_stroops: 100,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
             hmac_key: None,
         }
     }
@@ -556,13 +567,15 @@ impl<'a> MppServer<'a> {
                 reason: format!("invalid transaction hash: {hash_hex}"),
             })?;
 
-        let response = self
-            .rpc
-            .get_transaction(&XdrHash(hash_bytes))
-            .await
-            .map_err(|e| MppError::RpcFailed {
+        let response = call_with_timeout(
+            self.config.rpc_timeout,
+            "getTransaction",
+            self.rpc.get_transaction(&XdrHash(hash_bytes)),
+            |e| MppError::RpcFailed {
                 reason: e.to_string(),
-            })?;
+            },
+        )
+        .await?;
         if response.status != "SUCCESS" {
             return Err(MppError::VerificationFailed {
                 reason: format!("transaction status is {}", response.status),
@@ -655,7 +668,29 @@ impl<'a> MppServer<'a> {
         amount: i128,
         recipient: Address,
     ) -> Result<Receipt, MppError> {
-        let envelope = TransactionEnvelope::from_xdr_base64(transaction_b64, Limits::none())
+        if transaction_b64.len() > MAX_TRANSACTION_LEN {
+            return Err(MppError::XdrDecodingFailed {
+                reason: format!(
+                    "field `transaction` exceeds its maximum length of {MAX_TRANSACTION_LEN} bytes (got {} bytes)",
+                    transaction_b64.len()
+                ),
+            });
+        }
+        let transaction_bytes =
+            BASE64
+                .decode(transaction_b64)
+                .map_err(|e| MppError::XdrDecodingFailed {
+                    reason: e.to_string(),
+                })?;
+        if transaction_bytes.len() > MAX_TRANSACTION_XDR_BYTES {
+            return Err(MppError::XdrDecodingFailed {
+                reason: format!(
+                    "transaction XDR exceeds its maximum length of {MAX_TRANSACTION_XDR_BYTES} bytes (got {} bytes)",
+                    transaction_bytes.len()
+                ),
+            });
+        }
+        let envelope = TransactionEnvelope::from_xdr(&transaction_bytes, transaction_xdr_limits())
             .map_err(|e| MppError::XdrDecodingFailed {
                 reason: e.to_string(),
             })?;
@@ -670,14 +705,16 @@ impl<'a> MppServer<'a> {
             });
         }
 
-        let current_ledger = self
-            .rpc
-            .get_latest_ledger()
-            .await
-            .map_err(|e| MppError::RpcFailed {
+        let current_ledger = call_with_timeout(
+            self.config.rpc_timeout,
+            "getLatestLedger",
+            self.rpc.get_latest_ledger(),
+            |e| MppError::RpcFailed {
                 reason: e.to_string(),
-            })?
-            .sequence;
+            },
+        )
+        .await?
+        .sequence;
 
         let (credential_address, _signature_expiration_ledger) =
             legacy_credential_fields(&auth_entry.credentials)?;
@@ -751,13 +788,15 @@ impl<'a> MppServer<'a> {
             });
         }
 
-        let simulation = self
-            .rpc
-            .simulate_transaction_envelope(&envelope, None)
-            .await
-            .map_err(|e| MppError::RpcFailed {
+        let simulation = call_with_timeout(
+            self.config.rpc_timeout,
+            "simulateTransaction",
+            self.rpc.simulate_transaction_envelope(&envelope, None),
+            |e| MppError::RpcFailed {
                 reason: e.to_string(),
-            })?;
+            },
+        )
+        .await?;
         if let Some(error) = simulation.error {
             return Err(MppError::VerificationFailed {
                 reason: format!("simulation failed: {error}"),
@@ -780,13 +819,15 @@ impl<'a> MppServer<'a> {
                     reason: "server signer must be an Ed25519 account".to_string(),
                 });
             };
-            let account = self
-                .rpc
-                .get_account(&self.server_address().to_string())
-                .await
-                .map_err(|e| MppError::RpcFailed {
+            let account = call_with_timeout(
+                self.config.rpc_timeout,
+                "getAccount",
+                self.rpc.get_account(&self.server_address().to_string()),
+                |e| MppError::RpcFailed {
                     reason: e.to_string(),
-                })?;
+                },
+            )
+            .await?;
             let next_seq = stellar_xdr::SequenceNumber(account.seq_num.0 + 1);
             let fee = i64::try_from(simulation.min_resource_fee)
                 .unwrap_or(i64::MAX)
@@ -823,19 +864,25 @@ impl<'a> MppServer<'a> {
             );
             let network_id = network_id_hash(&self.network_passphrase);
             let signed_envelope = sign_transaction(rebuilt, self.signer, network_id)?;
-            self.rpc
-                .send_transaction_polling(&signed_envelope)
-                .await
-                .map_err(|e| MppError::SettlementFailed {
+            call_with_timeout(
+                self.config.rpc_timeout,
+                "sendTransaction",
+                self.rpc.send_transaction_polling(&signed_envelope),
+                |e| MppError::SettlementFailed {
                     reason: e.to_string(),
-                })?
+                },
+            )
+            .await?
         } else {
-            self.rpc
-                .send_transaction_polling(&envelope)
-                .await
-                .map_err(|e| MppError::SettlementFailed {
+            call_with_timeout(
+                self.config.rpc_timeout,
+                "sendTransaction",
+                self.rpc.send_transaction_polling(&envelope),
+                |e| MppError::SettlementFailed {
                     reason: e.to_string(),
-                })?
+                },
+            )
+            .await?
         };
 
         if response.status != "SUCCESS" {
@@ -924,7 +971,6 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use chrono::Duration as ChronoDuration;
     use sorocharge_signer::{build_charge_entry, sign_entry, CredentialKind};
     use stellar_xdr::{
@@ -954,6 +1000,7 @@ mod tests {
         let config = MppServerConfig::default();
         assert_eq!(config.max_transaction_fee_stroops, 50_000);
         assert_eq!(config.inclusion_buffer_stroops, 100);
+        assert_eq!(config.rpc_timeout, std::time::Duration::from_secs(30));
     }
 
     fn charge_request(fee_payer: bool) -> ChargeRequest {
@@ -1004,6 +1051,46 @@ mod tests {
             payload,
             source: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_timeout_bounds_server_calls() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        rpc.set_method_delay("getTransaction", std::time::Duration::from_secs(2));
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let config = MppServerConfig {
+            rpc_timeout: std::time::Duration::from_millis(25),
+            ..MppServerConfig::default()
+        };
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            config,
+        );
+        let expected = charge_request(false);
+        let credential = credential_for(
+            &expected,
+            Payload::Hash {
+                hash: "ab".repeat(32),
+            },
+        );
+        let started = std::time::Instant::now();
+
+        let result = server
+            .settle_credential(&credential, &expected, Utc::now(), false)
+            .await;
+
+        assert!(
+            matches!(result, Err(MppError::RpcTimeout { ref method }) if method == "getTransaction"),
+            "expected RPC timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "RPC timeout did not bound the server call: {:?}",
+            started.elapsed()
+        );
     }
 
     fn account_id(address: &Address) -> AccountId {
@@ -1328,6 +1415,39 @@ mod tests {
         assert!(
             matches!(result, Err(MppError::XdrDecodingFailed { .. })),
             "expected XdrDecodingFailed, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_mode_oversized_transaction_returns_specific_decoding_error() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let expected = charge_request(false);
+        let credential = credential_for(
+            &expected,
+            Payload::Transaction {
+                transaction: "A".repeat(MAX_TRANSACTION_LEN + 1),
+            },
+        );
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        let result = server
+            .settle_credential(&credential, &expected, Utc::now(), false)
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(MppError::XdrDecodingFailed { ref reason })
+                    if reason.contains("field `transaction` exceeds its maximum length")
+            ),
+            "expected the transaction length limit error, got {result:?}"
         );
     }
 
