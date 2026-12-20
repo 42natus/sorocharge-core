@@ -113,6 +113,7 @@ pub(crate) enum MockGetTransaction {
 pub(crate) struct MockRpcState {
     latest_ledger: u32,
     account_seq_num: i64,
+    latest_ledger_close_time: u32,
     min_resource_fee: u64,
     methods: Mutex<Vec<String>>,
     simulation_events: Mutex<Option<Vec<String>>>,
@@ -126,6 +127,7 @@ impl MockRpc {
         let state = Arc::new(MockRpcState {
             latest_ledger,
             account_seq_num,
+            latest_ledger_close_time: latest_ledger.saturating_sub(10),
             min_resource_fee: 100,
             methods: Mutex::new(Vec::new()),
             simulation_events: Mutex::new(None),
@@ -217,6 +219,7 @@ async fn handle_rpc(
                 Some(MockGetTransaction::Failed) => json!({
                     "status": "FAILED",
                     "latestLedger": state.latest_ledger,
+                    "latestLedgerCloseTime": state.latest_ledger_close_time,
                 }),
                 None => json!({
                     "error": {
