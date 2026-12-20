@@ -160,7 +160,7 @@ let response = client
 Issue a challenge and settle a received credential:
 
 ```rust
-use sorocharge_mpp::{MppServer, MppServerConfig};
+use sorocharge_mpp::{MppServer, MppServerConfig, SettlementOutcome};
 
 let server = MppServer::new(
     &rpc,
@@ -172,9 +172,20 @@ let server = MppServer::new(
 let header = server.build_challenge_header(&id, &realm, &charge_request, expires)?;
 // ... send `WWW-Authenticate: {header}` in your 402 response ...
 
-let receipt = server
+let outcome = server
     .settle_credential(&credential, &charge_request, chrono::Utc::now(), already_consumed)
     .await?;
+
+match outcome {
+    SettlementOutcome::Settled(receipt) => {
+        let value = sorocharge_mpp::encode_receipt_header(&receipt)?;
+        // include `Payment-Receipt: {value}` on the successful response
+    }
+    SettlementOutcome::Pending(pending) => {
+        // persist the hash and check it later; do not resubmit
+        let _hash = pending.transaction_hash;
+    }
+}
 ```
 
 `MppServer` doesn't own challenge storage, HMAC challenge-binding, or a
