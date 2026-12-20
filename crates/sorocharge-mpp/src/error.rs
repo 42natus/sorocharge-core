@@ -220,6 +220,19 @@ pub enum MppError {
     /// store indicates that the submitted transaction hash was previously consumed.
     /// Audited for issue #306; no mismatch found.
     HashAlreadyConsumed,
+    /// The credential's HMAC-bound challenge ID does not match the recomputed HMAC
+    /// from the echoed challenge parameters. This indicates either the challenge
+    /// parameters were altered or the wrong server key was used.
+    ChallengeHMACMismatch,
+    /// The credential's echoed challenge `id` does not match the challenge ID the
+    /// server issued. See issue #428.
+    ChallengeIDMismatch,
+    /// The credential's echoed challenge `realm` does not match the realm the
+    /// server issued. See issue #428.
+    ChallengeRealmMismatch,
+    /// The credential's echoed challenge `expires` does not match the expiry the
+    /// server issued, or the challenge has expired. See issue #428.
+    ChallengeExpiresMismatch,
     /// A verification check failed: structural or signature validation of the
     /// credential, transfer parameters (recipient, amount, asset), time bounds,
     /// simulation effects, or server fee ceiling constraints.
@@ -283,6 +296,10 @@ impl fmt::Display for MppError {
             ),
             Self::RpcFailed { reason } => write!(f, "Stellar RPC call failed: {reason}"),
             Self::HashAlreadyConsumed => write!(f, "transaction hash has already been consumed"),
+            Self::ChallengeHMACMismatch => write!(f, "challenge HMAC mismatch: echoed parameters do not match the bound challenge"),
+            Self::ChallengeIDMismatch => write!(f, "challenge ID mismatch: echoed id does not match issued challenge"),
+            Self::ChallengeRealmMismatch => write!(f, "challenge realm mismatch: echoed realm does not match issued challenge"),
+            Self::ChallengeExpiresMismatch => write!(f, "challenge expires mismatch: echoed expires does not match issued challenge"),
             Self::VerificationFailed { reason } => write!(f, "verification failed: {reason}"),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
         }
