@@ -34,7 +34,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use base64::Engine;
 use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use sorocharge_mpp::{
-    ChargeRequest, Credential, MethodDetails, MppServer, MppServerConfig, Payload,
+    encode_receipt_header, ChargeRequest, Credential, MethodDetails, MppServer, MppServerConfig,
+    Payload, SettlementOutcome,
 };
 use sorocharge_signer::{Address, Signer, SorochargeError};
 use stellar_xdr::{AccountId, PublicKey, ScAddress, Uint256};
@@ -141,6 +142,72 @@ fn issue_challenge(state: &AppState) -> Response {
     (StatusCode::PAYMENT_REQUIRED, headers, "payment required\n").into_response()
 }
 
+fn payment_error_response(
+    state: &AppState,
+    server: &MppServer<'_>,
+    error: &sorocharge_mpp::MppError,
+    request: &ChargeRequest,
+) -> Response {
+    let challenge_id = fresh_challenge_id(state);
+    let expires = Utc::now() + ChronoDuration::minutes(5);
+    let response = match server.error_response(error, &challenge_id, REALM, request, expires) {
+        Ok(response) => response,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to construct payment error response: {error}"),
+            )
+                .into_response()
+        }
+    };
+
+    let status = match StatusCode::from_u16(response.status) {
+        Ok(status) => status,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("invalid payment error status: {error}"),
+            )
+                .into_response()
+        }
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    if let Some(challenge) = response.www_authenticate {
+        match state.issued.lock() {
+            Ok(mut issued) => {
+                issued.insert(challenge_id, (request.clone(), expires));
+            }
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "challenge store is unavailable",
+                )
+                    .into_response()
+            }
+        }
+        let value = match HeaderValue::from_str(&challenge) {
+            Ok(value) => value,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("invalid payment challenge header: {error}"),
+                )
+                    .into_response()
+            }
+        };
+        headers.insert(axum::http::header::WWW_AUTHENTICATE, value);
+        headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    (status, headers, axum::Json(response.problem)).into_response()
+}
+
 /// Returns the credential sent in either the default `Authorization` header
 /// or the alternate `Payment-Authorization` header.
 fn credential_from_headers(headers: &HeaderMap) -> Option<Result<Credential, String>> {
@@ -208,7 +275,7 @@ async fn resource(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
         )
         .await
     {
-        Ok(receipt) => {
+        Ok(SettlementOutcome::Settled(receipt)) => {
             if let Some(hash) = pushed_hash {
                 state
                     .consumed_hashes
@@ -216,8 +283,16 @@ async fn resource(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
                     .expect("hash store poisoned")
                     .insert(hash);
             }
-            let encoded =
-                BASE64URL.encode(serde_json::to_vec(&receipt).expect("serialize receipt"));
+            let encoded = match encode_receipt_header(&receipt) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to encode payment receipt: {error}"),
+                    )
+                        .into_response()
+                }
+            };
             let mut out = HeaderMap::new();
             out.insert(
                 "payment-receipt",
@@ -225,9 +300,17 @@ async fn resource(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
             );
             (StatusCode::OK, out, "paid resource contents\n").into_response()
         }
+        Ok(SettlementOutcome::Pending(pending)) => (
+            StatusCode::ACCEPTED,
+            axum::Json(serde_json::json!({
+                "status": "pending",
+                "transactionHash": pending.transaction_hash,
+            })),
+        )
+            .into_response(),
         Err(e) => {
             eprintln!("settlement rejected: {e}");
-            issue_challenge(&state)
+            payment_error_response(&state, &server, &e, &expected)
         }
     }
 }

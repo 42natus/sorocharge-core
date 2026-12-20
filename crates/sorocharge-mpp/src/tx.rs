@@ -218,6 +218,25 @@ pub fn parse_payment_transaction(
     ))
 }
 
+/// Parses the payment transaction recorded by Stellar RPC for push mode.
+///
+/// Push mode accepts a fee-bump envelope because the transaction is already
+/// confirmed on-chain; its inner transaction is the payment whose transfer
+/// must match the challenge. Pull mode deliberately continues to reject
+/// fee-bump envelopes and accepts only a plain v1 transaction, which it
+/// submits unchanged.
+pub(crate) fn parse_push_payment_transaction(
+    envelope: &TransactionEnvelope,
+) -> Result<(TransferArgs, Transaction, SorobanAuthorizationEntry), MppError> {
+    match envelope {
+        TransactionEnvelope::TxFeeBump(fee_bump) => {
+            let stellar_xdr::FeeBumpTransactionInnerTx::Tx(inner) = &fee_bump.tx.inner_tx;
+            parse_payment_transaction(&TransactionEnvelope::Tx(inner.clone()))
+        }
+        _ => parse_payment_transaction(envelope),
+    }
+}
+
 /// Rebuilds a parsed sponsored-flow transaction with the server as source
 /// account, preserving operations and authorization entries unchanged.
 pub(crate) fn rebuild_for_settlement(

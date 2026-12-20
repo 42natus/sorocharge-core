@@ -32,7 +32,10 @@ same hash cannot both observe it as unconsumed. See the comments on `issued` and
 
 ```rust
 use chrono::{Duration, Utc};
-use sorocharge_mpp::{ChargeRequest, MethodDetails, MppServer, MppServerConfig};
+use sorocharge_mpp::{
+    encode_receipt_header, ChargeRequest, MethodDetails, MppServer, MppServerConfig,
+    SettlementOutcome,
+};
 
 let server = MppServer::new(
     &rpc,
@@ -64,12 +67,27 @@ let header = server.build_challenge_header(&challenge_id, &realm, &charge, expir
 ```rust
 let already_consumed = /* only relevant for push mode: your own hash-store lookup */;
 
-let receipt = server
+let outcome = server
     .settle_credential(&credential, &stored_charge, Utc::now(), already_consumed)
     .await?;
 
-// respond 200 with `Payment-Receipt: {base64url(receipt)}`
+match outcome {
+    SettlementOutcome::Settled(receipt) => {
+        let value = encode_receipt_header(&receipt)?;
+        // respond 200 with `Payment-Receipt: {value}`
+    }
+    SettlementOutcome::Pending(pending) => {
+        // persist `pending.transaction_hash`; do not resubmit it
+    }
+}
 ```
+
+Use `MppServer::error_response` to build RFC 9457 problem details and, when required,
+a fresh `WWW-Authenticate: Payment` challenge. Supply a unique challenge ID and save
+the new challenge in your own store. Set `Content-Type: application/problem+json`.
+The helper uses the canonical problem URIs from the live
+[Payment Authentication draft](https://paymentauth.org/draft-httpauth-payment-01.html)
+and the Stellar method's [`settlement-failed` error code](https://paymentauth.org/draft-stellar-charge-00.html#section-9-error-codes).
 
 `settle_credential` branches on `credential.payload`:
 
@@ -79,10 +97,17 @@ let receipt = server
   amount/asset/recipient via `sorocharge_signer::verify_entry`, re-simulates and checks
   only the expected balance moves (`sorocharge_signer::verify_transfer_effects`), then —
   sponsored only — rebuilds with your account as source, signs, submits, and polls.
-  Unsponsored transactions are submitted as received, unmodified.
+  Unsponsored transactions are submitted as received, unmodified. Pull mode deliberately
+  rejects fee-bump envelopes; only plain v1 envelopes are accepted.
 - **Push mode**: fetches the transaction via `getTransaction`, checks its status is
-  `SUCCESS` and the transfer shape matches, and refuses outright if the challenge specified
-  `feePayer: true` (push mode can never be fee-sponsored).
+  `SUCCESS` and the transfer shape matches. It unwraps a fee-bump envelope and verifies
+  its inner transaction, and refuses outright if the challenge specified `feePayer: true`
+  (push mode can never be fee-sponsored).
+
+Pull settlement returns `SettlementOutcome::Pending` with the RPC transaction hash when
+confirmation remains unresolved at timeout. `check_pending_settlement` checks its status
+without resubmitting. A `FAILED` ledger status remains `MppError::SettlementFailed`;
+RPC errors while checking an already-submitted hash are not treated as final failures.
 
 Every Stellar RPC call is bounded by `MppServerConfig::rpc_timeout`, which defaults to 30
 seconds. Set it explicitly for the latency budget of your service.
@@ -91,5 +116,5 @@ seconds. Set it explicitly for the latency budget of your service.
 
 See the [API reference](../api/mpp.md#mpperror) for the full list, including
 `PushModeForbidsFeePayer`, `ServerAddressConflict`, `HashAlreadyConsumed`, and the
-distinction between `VerificationFailed` (the credential itself didn't check out) and
-`SettlementFailed` (it checked out, but the on-chain submission didn't go through).
+distinction between `VerificationFailed` (the credential itself didn't check out),
+`SettlementFailed` (the transaction definitively failed), and a pending/unknown result.

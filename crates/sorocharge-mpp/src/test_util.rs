@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use sorocharge_signer::{Address, Signer, SorochargeError};
 use stellar_xdr::{
     AccountEntry, AccountId, LedgerEntryData, Limits, PublicKey, ScAddress, SequenceNumber,
-    SorobanTransactionData, Uint256, WriteXdr,
+    SorobanTransactionData, TransactionEnvelope, Uint256, WriteXdr,
 };
 
 use crate::header::{build_www_authenticate_header, decode_base64url_json, encode_base64url_jcs};
@@ -103,12 +103,18 @@ pub(crate) struct MockRpc {
 /// What `getTransaction` should answer, for tests that need a result other
 /// than the default "method not implemented" error.
 #[allow(dead_code)]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum MockGetTransaction {
     /// A JSON-RPC error, as a transport/RPC failure produces.
     RpcError,
     /// A successful response whose on-chain transaction failed.
     Failed,
+    /// A successful response whose transaction is still pending.
+    Pending,
+    /// A successful response reporting a confirmed transaction without its envelope.
+    Confirmed,
+    /// A successful response containing a confirmed transaction envelope.
+    Success(Box<TransactionEnvelope>),
     /// A successful confirmed transaction.
     Success,
 }
@@ -239,7 +245,11 @@ async fn handle_rpc(
             })
         }
         "getTransaction" => {
-            let outcome = *state.get_transaction.lock().expect("get transaction lock");
+            let outcome = state
+                .get_transaction
+                .lock()
+                .expect("get transaction lock")
+                .clone();
             match outcome {
                 Some(MockGetTransaction::RpcError) => {
                     return Json(json!({
@@ -253,6 +263,22 @@ async fn handle_rpc(
                     "latestLedger": state.latest_ledger,
                     "latestLedgerCloseTime": state.latest_ledger_close_time,
                 }),
+                Some(MockGetTransaction::Pending) => json!({
+                    "status": "PENDING",
+                    "latestLedger": state.latest_ledger,
+                    "latestLedgerCloseTime": state.latest_ledger_close_time,
+                }),
+                Some(MockGetTransaction::Confirmed) => json!({
+                    "status": "SUCCESS",
+                    "latestLedger": state.latest_ledger,
+                    "latestLedgerCloseTime": state.latest_ledger_close_time,
+                }),
+                Some(MockGetTransaction::Success(envelope)) => json!({
+                    "status": "SUCCESS",
+                    "envelopeXdr": envelope.to_xdr_base64(Limits::none())
+                        .expect("encode a transaction envelope"),
+                    "latestLedger": state.latest_ledger,
+                    "latestLedgerCloseTime": state.latest_ledger_close_time,
                 Some(MockGetTransaction::Success) => json!({
                     "status": "SUCCESS",
                     "latestLedger": state.latest_ledger,
@@ -267,6 +293,12 @@ async fn handle_rpc(
                 }),
             }
         }
+        "sendTransaction" => json!({
+            "hash": "aa".repeat(32),
+            "status": "PENDING",
+            "latestLedger": state.latest_ledger,
+            "latestLedgerCloseTime": 0,
+        }),
         "sendTransaction" => {
             let success = *state
                 .send_transaction_success
@@ -402,6 +434,7 @@ async fn handle_resource(
             &request_b64,
             state.expires.as_deref(),
         )
+        .expect("encode a valid mock challenge");
         .expect("challenge header should build");
         let mut out = HeaderMap::new();
         out.insert(

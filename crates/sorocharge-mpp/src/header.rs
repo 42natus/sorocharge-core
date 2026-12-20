@@ -1,8 +1,7 @@
 //! Parsing and building the `WWW-Authenticate: Payment` challenge,
 //! `Authorization: Payment` credential, and `Payment-Receipt` header values
-//! defined by `draft-httpauth-payment-01`, plus the JCS + base64url
-//! encoding those specs require for the `request` and credential/receipt
-//! payloads.
+//! defined by `draft-httpauth-payment-01`, plus the JCS + base64url encoding
+//! those specs require for the `request`, credential, and receipt payloads.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use base64::Engine;
@@ -11,6 +10,15 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 use crate::error::MppError;
+use crate::types::Receipt;
+
+/// Encodes a settlement receipt for the `Payment-Receipt` response header.
+///
+/// The returned value is the receipt JSON serialized with JCS and encoded
+/// as unpadded base64url, as required by `draft-httpauth-payment-01`.
+pub fn encode_receipt_header(receipt: &Receipt) -> Result<String, MppError> {
+    encode_base64url_jcs(receipt)
+}
 
 /// Splits `s` on `sep`, treating any run between two `"` characters as
 /// opaque. Handles RFC 9110 quoted-pair escapes (`\"` and `\\`) so that
@@ -434,5 +442,24 @@ mod tests {
     #[test]
     fn builder_rejects_non_ascii_quoted_string_values() {
         assert!(build_www_authenticate_header("réalm", "api.example", "request", None).is_err());
+    #[test]
+    fn receipt_header_is_jcs_base64url_and_round_trips() {
+        let receipt = Receipt {
+            method: "stellar".to_string(),
+            reference: "a1b2c3".to_string(),
+            status: "success".to_string(),
+            timestamp: "2026-12-20T18:00:00Z".to_string(),
+            external_id: Some("order-42".to_string()),
+        };
+
+        let encoded = encode_receipt_header(&receipt).expect("encode receipt header");
+        let decoded_bytes = BASE64URL.decode(&encoded).expect("base64url");
+        assert_eq!(
+            decoded_bytes,
+            br#"{"externalId":"order-42","method":"stellar","reference":"a1b2c3","status":"success","timestamp":"2026-12-20T18:00:00Z"}"#
+        );
+        let decoded: Receipt =
+            decode_base64url_json(&encoded).expect("client receipt decoder accepts header");
+        assert_eq!(decoded, receipt);
     }
 }

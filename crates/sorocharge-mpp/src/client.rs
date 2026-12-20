@@ -81,9 +81,9 @@ fn parse_expires(expires: Option<&str>) -> Result<u64, MppError> {
     }
 }
 
-/// Finds a `Payment` challenge with `method="stellar"` and `intent="charge"`
-/// among zero or more `WWW-Authenticate` headers. Returns the first matching
-/// challenge's parsed params, or an appropriate error.
+/// Finds a `Payment` challenge among zero or more `WWW-Authenticate` headers.
+/// Returns the first payment challenge's parsed params so the caller can
+/// report unsupported methods and intents distinctly from a missing challenge.
 pub(crate) fn find_payment_challenge(
     www_authenticate_headers: &[reqwest::header::HeaderValue],
 ) -> Result<BTreeMap<String, String>, MppError> {
@@ -95,6 +95,7 @@ pub(crate) fn find_payment_challenge(
         if !header_str.to_lowercase().starts_with("payment") {
             continue;
         }
+        return crate::header::parse_payment_auth_params(header_str);
         let params = crate::header::parse_payment_auth_params(header_str)?;
         return Ok(params);
     }
@@ -429,6 +430,7 @@ impl<'a> MppClient<'a> {
         let www_authenticate: Vec<_> = first
             .headers()
             .get_all(reqwest::header::WWW_AUTHENTICATE)
+            .into_iter()
             .iter()
             .cloned()
             .collect();
