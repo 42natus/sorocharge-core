@@ -16,11 +16,17 @@
 //! return a typed `Result` — never a panic.
 
 use libfuzzer_sys::fuzz_target;
-use sorocharge_mpp::fuzzing::parse_payment_transaction;
-use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
+use sorocharge_mpp::fuzzing::{
+    parse_payment_transaction, transaction_envelope_limits, MAX_TRANSACTION_XDR_BYTES,
+};
+use stellar_xdr::{ReadXdr, TransactionEnvelope};
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(envelope) = TransactionEnvelope::from_xdr(data, Limits::none()) else {
+    if data.len() > MAX_TRANSACTION_XDR_BYTES {
+        return;
+    }
+
+    let Ok(envelope) = TransactionEnvelope::from_xdr(data, transaction_envelope_limits()) else {
         // Malformed input is expected and must stay an `Err`, not a panic.
         return;
     };

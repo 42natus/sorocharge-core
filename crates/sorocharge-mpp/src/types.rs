@@ -17,10 +17,11 @@
 //! naming the offending field and both lengths — it is never silently
 //! truncated. This is a defense-in-depth complement to any overall
 //! body-size cap, not a duplicate of it. Machine payloads with no meaningful
-//! small bound — the base64url `Challenge.request` blob and the
-//! `Payload::Transaction` envelope — are deliberately left out.
+//! small bound — the base64url `Challenge.request` blob — is deliberately
+//! left out. Transaction envelopes have a separate protocol-specific limit.
 
 use serde::{Deserialize, Serialize};
+use stellar_xdr::Limits;
 
 // ---------------------------------------------------------------------------
 // Per-field maximum lengths, in UTF-8 bytes.
@@ -50,6 +51,21 @@ pub const MAX_REALM_LEN: usize = 253;
 /// `sorocharge-x402`'s `MAX_DESCRIPTION_LEN`, so one number bounds the
 /// same-named field in both protocol crates.
 pub const MAX_DESCRIPTION_LEN: usize = 2048;
+
+/// Maximum encoded byte length of `Payload::Transaction`.
+///
+/// The corresponding decoded envelope is capped at just under 1 MiB, and
+/// XDR decoding also applies explicit collection-length and nesting limits.
+pub const MAX_TRANSACTION_LEN: usize = 1_398_100;
+pub(crate) const MAX_TRANSACTION_XDR_BYTES: usize = 1_048_575;
+pub(crate) const MAX_TRANSACTION_XDR_DEPTH: u32 = 100;
+
+pub(crate) fn transaction_xdr_limits() -> Limits {
+    Limits {
+        depth: MAX_TRANSACTION_XDR_DEPTH,
+        len: MAX_TRANSACTION_XDR_BYTES,
+    }
+}
 
 /// Rejects `value` if it exceeds `max` bytes, naming the field and both
 /// lengths in the error so the receiver can tell which field broke the
@@ -107,6 +123,13 @@ where
     D: serde::Deserializer<'de>,
 {
     bounded_opt_string(deserializer, "description", MAX_DESCRIPTION_LEN)
+}
+
+fn deserialize_transaction<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bounded_string(deserializer, "transaction", MAX_TRANSACTION_LEN)
 }
 
 /// The Stellar-specific `methodDetails` object inside a charge request.
@@ -297,8 +320,12 @@ pub struct Challenge {
 #[serde(tag = "type", rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Payload {
-    /// Pull mode (default): a base64-encoded `TransactionEnvelope`.
-    Transaction { transaction: String },
+    /// Pull mode (default): a base64-encoded `TransactionEnvelope`, bounded
+    /// by [`MAX_TRANSACTION_LEN`] bytes before it reaches the XDR decoder.
+    Transaction {
+        #[serde(deserialize_with = "deserialize_transaction")]
+        transaction: String,
+    },
     /// Push mode (fallback): a 64-character hex transaction hash, for a
     /// transaction the client already broadcast itself.
     Hash { hash: String },
@@ -576,6 +603,24 @@ mod tests {
             "description",
             MAX_DESCRIPTION_LEN,
             MAX_DESCRIPTION_LEN + 1,
+        );
+    }
+
+    #[test]
+    fn oversized_transaction_payload_is_rejected_during_deserialization() {
+        let json = serde_json::json!({
+            "type": "transaction",
+            "transaction": "x".repeat(MAX_TRANSACTION_LEN + 1),
+        })
+        .to_string();
+        let err = serde_json::from_str::<Payload>(&json)
+            .expect_err("oversized transaction payloads must be rejected");
+        assert!(
+            err.to_string().contains(&format!(
+                "field `transaction` exceeds its maximum length of {MAX_TRANSACTION_LEN} bytes (got {} bytes)",
+                MAX_TRANSACTION_LEN + 1
+            )),
+            "unexpected error: {err}"
         );
     }
 

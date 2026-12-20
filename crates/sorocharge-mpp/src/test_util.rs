@@ -9,6 +9,7 @@
 //! transport and JSON shapes without an API change.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -117,6 +118,7 @@ pub(crate) struct MockRpcState {
     methods: Mutex<Vec<String>>,
     simulation_events: Mutex<Option<Vec<String>>>,
     get_transaction: Mutex<Option<MockGetTransaction>>,
+    method_delay: Mutex<Option<(String, Duration)>>,
 }
 
 impl MockRpc {
@@ -130,6 +132,7 @@ impl MockRpc {
             methods: Mutex::new(Vec::new()),
             simulation_events: Mutex::new(None),
             get_transaction: Mutex::new(None),
+            method_delay: Mutex::new(None),
         });
         let router = Router::new()
             .route("/", post(handle_rpc))
@@ -159,6 +162,12 @@ impl MockRpc {
             .expect("get transaction lock") = Some(outcome);
     }
 
+    /// Delays the named RPC method, allowing callers' deadlines to be tested.
+    pub(crate) fn set_method_delay(&self, method: &str, delay: Duration) {
+        *self.state.method_delay.lock().expect("method delay lock") =
+            Some((method.to_string(), delay));
+    }
+
     /// The JSON-RPC methods the client called, in order.
     pub(crate) fn methods(&self) -> Vec<String> {
         self.state.methods.lock().expect("methods lock").clone()
@@ -180,6 +189,16 @@ async fn handle_rpc(
         .lock()
         .expect("methods lock")
         .push(method.clone());
+    let delay = state
+        .method_delay
+        .lock()
+        .expect("method delay lock")
+        .as_ref()
+        .filter(|(delayed_method, _)| delayed_method == &method)
+        .map(|(_, duration)| *duration);
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
 
     let result = match method.as_str() {
         "getLatestLedger" => json!({
@@ -269,17 +288,40 @@ pub(crate) struct MockResourceState {
     id: String,
     realm: String,
     expires: Option<String>,
+    paid_status: StatusCode,
+    paid_headers: HeaderMap,
+    paid_body: String,
     captured: Mutex<Option<Credential>>,
     requests: Mutex<u32>,
 }
 
 impl MockResource {
     pub(crate) async fn spawn(charge: ChargeRequest, expires: Option<String>) -> Self {
+        Self::spawn_with_paid_response(
+            charge,
+            expires,
+            StatusCode::OK,
+            HeaderMap::new(),
+            "paid resource body\n".to_string(),
+        )
+        .await
+    }
+
+    pub(crate) async fn spawn_with_paid_response(
+        charge: ChargeRequest,
+        expires: Option<String>,
+        paid_status: StatusCode,
+        paid_headers: HeaderMap,
+        paid_body: String,
+    ) -> Self {
         let state = Arc::new(MockResourceState {
             charge,
             id: "test-challenge".to_string(),
             realm: "test.example".to_string(),
             expires,
+            paid_status,
+            paid_headers,
+            paid_body,
             captured: Mutex::new(None),
             requests: Mutex::new(0),
         });
@@ -336,5 +378,10 @@ async fn handle_resource(
     let credential: Credential =
         decode_base64url_json(encoded).expect("credential base64url-decodes to JSON");
     *state.captured.lock().expect("credential lock") = Some(credential);
-    (StatusCode::OK, "paid resource body\n").into_response()
+    (
+        state.paid_status,
+        state.paid_headers.clone(),
+        state.paid_body.clone(),
+    )
+        .into_response()
 }
