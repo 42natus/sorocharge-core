@@ -27,7 +27,7 @@ pub use error::{MppError, MppErrorResponse, MppResponseSnapshot, ProblemDetails}
 pub use header::encode_receipt_header;
 pub use client::{MppClient, MppPaymentMode, MppResponse};
 pub use error::{MppError, MppResponseSnapshot};
-pub use server::{MppServer, MppServerConfig};
+pub use server::{ConsumedHashStore, InMemoryConsumedHashStore, MppServer, MppServerConfig};
 pub use types::{
     Challenge, ChargeRequest, Credential, MethodDetails, Payload, PendingSettlement, Receipt,
     SettlementOutcome, SettlementStatus, MAX_DESCRIPTION_LEN, MAX_REALM_LEN, MAX_TRANSACTION_LEN,

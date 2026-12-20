@@ -8,6 +8,7 @@
 //! `reqwest::Client`, so pointing each at a local server exercises the real
 //! transport and JSON shapes without an API change.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -109,6 +110,7 @@ pub(crate) enum MockGetTransaction {
     RpcError,
     /// A successful response whose on-chain transaction failed.
     Failed,
+    /// A successful on-chain transaction.
     /// A successful response whose transaction is still pending.
     Pending,
     /// A successful response reporting a confirmed transaction without its envelope.
@@ -121,7 +123,7 @@ pub(crate) enum MockGetTransaction {
 
 pub(crate) struct MockRpcState {
     latest_ledger: u32,
-    account_seq_num: i64,
+    account_seq_num: AtomicI64,
     latest_ledger_close_time: u32,
     min_resource_fee: u64,
     methods: Mutex<Vec<String>>,
@@ -129,6 +131,8 @@ pub(crate) struct MockRpcState {
     get_transaction: Mutex<Option<MockGetTransaction>>,
     send_transaction_success: Mutex<bool>,
     method_delay: Mutex<Option<(String, Duration)>>,
+    send_transaction_status: Mutex<Option<String>>,
+    submitted_transactions: Mutex<Vec<String>>,
 }
 
 impl MockRpc {
@@ -137,7 +141,7 @@ impl MockRpc {
     pub(crate) async fn spawn(latest_ledger: u32, account_seq_num: i64) -> Self {
         let state = Arc::new(MockRpcState {
             latest_ledger,
-            account_seq_num,
+            account_seq_num: AtomicI64::new(account_seq_num),
             latest_ledger_close_time: latest_ledger.saturating_sub(10),
             min_resource_fee: 100,
             methods: Mutex::new(Vec::new()),
@@ -145,6 +149,8 @@ impl MockRpc {
             get_transaction: Mutex::new(None),
             send_transaction_success: Mutex::new(false),
             method_delay: Mutex::new(None),
+            send_transaction_status: Mutex::new(None),
+            submitted_transactions: Mutex::new(Vec::new()),
         });
         let router = Router::new()
             .route("/", post(handle_rpc))
@@ -153,7 +159,7 @@ impl MockRpc {
         Self { url, state }
     }
 
-    /// Sets custom simulation events for the next `simulateTransaction` call.
+    /// Sets custom simulation events returned by each `simulateTransaction` call.
     /// The events should be base64-encoded XDR DiagnosticEvent structures.
     #[allow(dead_code)]
     pub(crate) fn set_simulation_events(&self, events: Vec<String>) {
@@ -174,6 +180,24 @@ impl MockRpc {
             .expect("get transaction lock") = Some(outcome);
     }
 
+    pub(crate) fn set_account_seq_num(&self, sequence: i64) {
+        self.state.account_seq_num.store(sequence, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_send_transaction_status(&self, status: &str) {
+        *self
+            .state
+            .send_transaction_status
+            .lock()
+            .expect("send transaction status lock") = Some(status.to_string());
+    }
+
+    pub(crate) fn submitted_transactions(&self) -> Vec<String> {
+        self.state
+            .submitted_transactions
+            .lock()
+            .expect("submitted transactions lock")
+            .clone()
     #[allow(dead_code)]
     pub(crate) fn set_send_transaction_success(&self, success: bool) {
         *self
@@ -229,7 +253,7 @@ async fn handle_rpc(
         }),
         "getLedgerEntries" => {
             let account = AccountEntry {
-                seq_num: SequenceNumber(state.account_seq_num),
+                seq_num: SequenceNumber(state.account_seq_num.load(Ordering::SeqCst)),
                 ..Default::default()
             };
             let xdr = LedgerEntryData::Account(account)
@@ -263,6 +287,10 @@ async fn handle_rpc(
                     "latestLedger": state.latest_ledger,
                     "latestLedgerCloseTime": state.latest_ledger_close_time,
                 }),
+                Some(MockGetTransaction::Success) => json!({
+                    "status": "SUCCESS",
+                    "txHash": "aa".repeat(32),
+                    "latestLedger": state.latest_ledger,
                 Some(MockGetTransaction::Pending) => json!({
                     "status": "PENDING",
                     "latestLedger": state.latest_ledger,
@@ -293,6 +321,30 @@ async fn handle_rpc(
                 }),
             }
         }
+        "sendTransaction" => {
+            if let Some(transaction) = request
+                .get("params")
+                .and_then(|params| params.get("transaction"))
+                .and_then(Value::as_str)
+            {
+                state
+                    .submitted_transactions
+                    .lock()
+                    .expect("submitted transactions lock")
+                    .push(transaction.to_string());
+            }
+            let status = state
+                .send_transaction_status
+                .lock()
+                .expect("send transaction status lock")
+                .clone()
+                .unwrap_or_else(|| "ERROR".to_string());
+            json!({
+                "hash": "aa".repeat(32),
+                "status": status,
+                "latestLedger": state.latest_ledger,
+                "latestLedgerCloseTime": 0,
+            })
         "sendTransaction" => json!({
             "hash": "aa".repeat(32),
             "status": "PENDING",
@@ -328,7 +380,7 @@ async fn handle_rpc(
                 .simulation_events
                 .lock()
                 .expect("simulation events lock")
-                .take()
+                .clone()
                 .unwrap_or_default();
             json!({
                 "minResourceFee": state.min_resource_fee.to_string(),
@@ -434,6 +486,7 @@ async fn handle_resource(
             &request_b64,
             state.expires.as_deref(),
         )
+        .expect("encode the payment challenge");
         .expect("encode a valid mock challenge");
         .expect("challenge header should build");
         let mut out = HeaderMap::new();

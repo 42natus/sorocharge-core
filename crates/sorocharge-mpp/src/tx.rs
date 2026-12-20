@@ -238,20 +238,25 @@ pub(crate) fn parse_push_payment_transaction(
 }
 
 /// Rebuilds a parsed sponsored-flow transaction with the server as source
-/// account, preserving operations and authorization entries unchanged.
+/// account and a finite settlement deadline, preserving operations and
+/// authorization entries unchanged.
 pub(crate) fn rebuild_for_settlement(
     tx: &Transaction,
     source: AccountId,
     fee: u32,
     seq_num: SequenceNumber,
     soroban_data: SorobanTransactionData,
+    max_time_unix: u64,
 ) -> Transaction {
     let AccountId(PublicKey::PublicKeyTypeEd25519(source_key)) = source;
     Transaction {
         source_account: MuxedAccount::Ed25519(source_key),
         fee,
         seq_num,
-        cond: Preconditions::None,
+        cond: Preconditions::Time(TimeBounds {
+            min_time: TimePoint(0),
+            max_time: TimePoint(max_time_unix),
+        }),
         memo: Memo::None,
         operations: tx.operations.clone(),
         ext: TransactionExt::V1(soroban_data),
@@ -416,6 +421,40 @@ mod tests {
         assert!(
             matches!(result, Err(MppError::UnexpectedTransactionShape { ref reason }) if reason.contains("exactly one operation")),
             "expected UnexpectedTransactionShape for two operations, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn rebuild_for_settlement_sets_the_sponsored_transaction_deadline() {
+        let params = test_params();
+        let signer = TestSigner {
+            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
+            address: params.payer.clone(),
+        };
+        let unsigned = build_charge_entry(&params, CredentialKind::Legacy).unwrap();
+        let signed = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015").unwrap();
+        let envelope = build_sponsored_envelope(&params, &signed).unwrap();
+        let (_, tx, _) = parse_payment_transaction(&envelope).unwrap();
+        let source = match signer.address() {
+            ScAddress::Account(account) => account,
+            _ => panic!("test signer address is an account"),
+        };
+
+        let rebuilt = rebuild_for_settlement(
+            &tx,
+            source,
+            200,
+            SequenceNumber(6),
+            SorobanTransactionData::default(),
+            1_800_000_000,
+        );
+
+        assert_eq!(
+            rebuilt.cond,
+            Preconditions::Time(TimeBounds {
+                min_time: TimePoint(0),
+                max_time: TimePoint(1_800_000_000),
+            })
         );
     }
 

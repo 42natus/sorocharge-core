@@ -43,6 +43,32 @@ and RPC calls have explicit deadlines; RPC calls default to 30 seconds and can b
 with `with_rpc_timeout`. It always uses the legacy credential type — this spec never
 mentions `AddressV2`.
 
+For APIs that require another method or a request body, use `request_with_payment`:
+
+```rust
+let mut headers = reqwest::header::HeaderMap::new();
+headers.insert(
+    reqwest::header::CONTENT_TYPE,
+    reqwest::header::HeaderValue::from_static("application/json"),
+);
+let response = client
+    .request_with_payment(
+        "https://api.example.com/agent-endpoint",
+        reqwest::Method::POST,
+        headers,
+        Some(br#"{"query":"status"}"#.to_vec()),
+        &signer,
+        "Test SDF Network ; September 2015",
+    )
+    .await?;
+```
+
+The method, caller headers, and body are repeated on the paid retry. When a body is
+provided, the client computes and sends its RFC 9530 `Content-Digest` on both attempts;
+if the Challenge's `digest` does not match, it refuses to sign a payment credential.
+Redirects are disabled for both attempts so neither an unpaid probe nor a payment
+credential is forwarded to another origin.
+
 ## Sponsored vs. unsponsored
 
 The server decides, via `methodDetails.feePayer` in the challenge — you don't choose.

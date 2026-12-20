@@ -2,6 +2,10 @@
 //! receive a `Payment` challenge, build and sign a charge (pull mode,
 //! sponsored or unsponsored), and retry with the credential attached.
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use sorocharge_signer::{
     build_charge_entry, network_id_hash, sign_entry, ChargeParams, CredentialKind, Signer,
 };
@@ -82,6 +86,8 @@ fn parse_expires(expires: Option<&str>) -> Result<u64, MppError> {
 }
 
 /// Finds a `Payment` challenge among zero or more `WWW-Authenticate` headers.
+/// Method and intent support are checked after parsing so callers receive
+/// their specific unsupported-method or unsupported-intent errors.
 /// Returns the first payment challenge's parsed params so the caller can
 /// report unsupported methods and intents distinctly from a missing challenge.
 pub(crate) fn find_payment_challenge(
@@ -112,6 +118,29 @@ async fn retry_get<T: reqwest::IntoUrl + Clone>(
     url: T,
 ) -> Result<reqwest::Response, MppError> {
     sorocharge_signer::retry_get(http, url, |reason| MppError::HttpRequestFailed { reason }).await
+}
+
+fn content_digest(body: &[u8]) -> String {
+    format!("sha-256=:{}:", BASE64.encode(Sha256::digest(body)))
+}
+
+async fn send_request_once(
+    http: &reqwest::Client,
+    url: &str,
+    method: reqwest::Method,
+    headers: reqwest::header::HeaderMap,
+    body: Option<Vec<u8>>,
+) -> Result<reqwest::Response, MppError> {
+    let mut request = http.request(method, url).headers(headers);
+    if let Some(body) = body {
+        request = request.body(body);
+    }
+    request
+        .send()
+        .await
+        .map_err(|error| MppError::HttpRequestFailed {
+            reason: error.to_string(),
+        })
 }
 
 /// A successful HTTP response from [`MppClient::get_with_payment`], with its
@@ -227,6 +256,7 @@ impl<'a> MppClient<'a> {
     ) -> Result<Self, MppError> {
         let http = reqwest::Client::builder()
             .timeout(request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| MppError::HttpRequestFailed {
                 reason: e.to_string(),
@@ -408,7 +438,69 @@ impl<'a> MppClient<'a> {
         signer: &dyn Signer,
         network_passphrase: &str,
     ) -> Result<MppResponse, MppError> {
-        let first = retry_get(&self.http, url).await?;
+        self.request_with_payment(
+            url,
+            reqwest::Method::GET,
+            reqwest::header::HeaderMap::new(),
+            None,
+            signer,
+            network_passphrase,
+        )
+        .await
+    }
+
+    /// Performs an MPP payment flow for an HTTP request with an explicit
+    /// method, headers, and repeatable byte body. The same request is sent
+    /// before and after the challenge; when a body exists, its RFC 9530
+    /// `Content-Digest` is computed and sent on both attempts. A challenge
+    /// digest that does not match the body is rejected before signing.
+    ///
+    /// Non-GET requests are sent once per payment attempt, without automatic
+    /// transport retries that could duplicate caller-side effects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MppError::DigestMismatch`] when the challenge binds a
+    /// different body, or another [`MppError`] for the usual HTTP, challenge,
+    /// signing, or RPC failures.
+    pub async fn request_with_payment(
+        &self,
+        url: &str,
+        request_method: reqwest::Method,
+        headers: reqwest::header::HeaderMap,
+        body: Option<Vec<u8>>,
+        signer: &dyn Signer,
+        network_passphrase: &str,
+    ) -> Result<MppResponse, MppError> {
+        let body_digest = body.as_deref().map(content_digest);
+        let mut request_headers = headers;
+        if let Some(digest) = &body_digest {
+            let header_value = reqwest::header::HeaderValue::from_str(digest).map_err(|error| {
+                MppError::InvalidRequestDigest {
+                    reason: error.to_string(),
+                }
+            })?;
+            request_headers.insert(
+                reqwest::header::HeaderName::from_static("content-digest"),
+                header_value,
+            );
+        }
+
+        let first = if request_method == reqwest::Method::GET
+            && body.is_none()
+            && request_headers.is_empty()
+        {
+            retry_get(&self.http, url).await?
+        } else {
+            send_request_once(
+                &self.http,
+                url,
+                request_method.clone(),
+                request_headers.clone(),
+                body.clone(),
+            )
+            .await?
+        };
 
         if first.status() == reqwest::StatusCode::OK {
             return parse_success_response(first).await;
@@ -475,6 +567,15 @@ impl<'a> MppClient<'a> {
             .clone();
         let expires = params.get("expires").cloned();
         let header_field = params.get("header").cloned();
+        if let Some(expected_digest) = params.get("digest") {
+            let actual_digest = body_digest.as_deref().unwrap_or("no request body");
+            if expected_digest != actual_digest {
+                return Err(MppError::DigestMismatch {
+                    expected: expected_digest.clone(),
+                    actual: actual_digest.to_string(),
+                });
+            }
+        }
 
         let charge_request: ChargeRequest = decode_base64url_json(&request_b64)
             .map_err(|reason| MppError::InvalidChargeRequest { reason })?;
@@ -727,18 +828,19 @@ impl<'a> MppClient<'a> {
         let credential_value = encode_base64url_jcs(&credential)?;
 
         let header_name = match header_field.as_deref() {
-            Some("Payment-Authorization") => "Payment-Authorization",
-            _ => "Authorization",
+            Some("Payment-Authorization") => {
+                reqwest::header::HeaderName::from_static("payment-authorization")
+            }
+            _ => reqwest::header::AUTHORIZATION,
         };
-        let second = self
-            .http
-            .get(url)
-            .header(header_name, format!("Payment {credential_value}"))
-            .send()
-            .await
-            .map_err(|e| MppError::HttpRequestFailed {
-                reason: e.to_string(),
-            })?;
+        let authorization =
+            reqwest::header::HeaderValue::from_str(&format!("Payment {credential_value}"))
+                .map_err(|error| MppError::HttpRequestFailed {
+                    reason: error.to_string(),
+                })?;
+        let mut paid_headers = request_headers;
+        paid_headers.insert(header_name, authorization);
+        let second = send_request_once(&self.http, url, request_method, paid_headers, body).await?;
 
         if second.status() != reqwest::StatusCode::OK {
             let status = second.status().as_u16();
@@ -756,15 +858,24 @@ impl<'a> MppClient<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::HeaderValue;
     use axum::response::IntoResponse;
+    use axum::routing::any;
+    use axum::Router;
+    use chrono::Duration as ChronoDuration;
     use sorocharge_signer::SorochargeError;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     use std::time::Duration;
     use stellar_xdr::{AccountId, MuxedAccount, Preconditions, TransactionEnvelope, Uint256};
 
     use crate::test_util::{FailingSigner, MockResource, MockRpc, TestSigner};
     use crate::types::MethodDetails;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
-    use base64::Engine as _;
 
     const NETWORK: &str = "Test SDF Network ; September 2015";
     const CURRENT_LEDGER: u32 = 1_000;
@@ -802,6 +913,297 @@ mod tests {
             panic!("expected a transaction payload");
         };
         TransactionEnvelope::from_xdr_base64(transaction, Limits::none()).expect("decode envelope")
+    }
+
+    async fn serve_test_router(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind an ephemeral localhost port");
+        let address = listener.local_addr().expect("read listener address");
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("serve test router");
+        });
+        format!("http://{address}")
+    }
+
+    #[derive(Clone)]
+    struct CapturedRequest {
+        method: axum::http::Method,
+        headers: axum::http::HeaderMap,
+        body: Bytes,
+    }
+
+    struct BodyChallengeState {
+        challenge: HeaderValue,
+        requests: std::sync::Mutex<Vec<CapturedRequest>>,
+    }
+
+    async fn handle_body_challenge(
+        State(state): State<Arc<BodyChallengeState>>,
+        method: axum::http::Method,
+        headers: axum::http::HeaderMap,
+        body: Bytes,
+    ) -> axum::response::Response {
+        let paid = headers.contains_key(axum::http::header::AUTHORIZATION)
+            || headers.contains_key("payment-authorization");
+        state
+            .requests
+            .lock()
+            .expect("captured request lock")
+            .push(CapturedRequest {
+                method,
+                headers,
+                body,
+            });
+        if paid {
+            (axum::http::StatusCode::OK, "paid").into_response()
+        } else {
+            (
+                axum::http::StatusCode::PAYMENT_REQUIRED,
+                [(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    state.challenge.clone(),
+                )],
+            )
+                .into_response()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_body_and_content_digest_are_repeated_through_payment_flow() {
+        const EXPECTED_DIGEST: &str = "sha-256=:k6I5cakU5erL8KjSUVTNownDwccvu5kU1Hxg88toFYg=:";
+        let body = b"{\"hello\":\"world\"}".to_vec();
+        assert_eq!(content_digest(&body), EXPECTED_DIGEST);
+
+        let request_b64 =
+            crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
+        let challenge = HeaderValue::from_str(&format!(
+            "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+             intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", digest=\"{EXPECTED_DIGEST}\"",
+            expires_in(300)
+        ))
+        .expect("challenge is a valid header");
+        let state = Arc::new(BodyChallengeState {
+            challenge,
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let url = format!(
+            "{}/resource",
+            serve_test_router(
+                Router::new()
+                    .route("/resource", any(handle_body_challenge))
+                    .with_state(state.clone()),
+            )
+            .await
+        );
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert("x-request-id", HeaderValue::from_static("mpp-post-test"));
+
+        let response = client
+            .request_with_payment(
+                &url,
+                reqwest::Method::POST,
+                headers,
+                Some(body.clone()),
+                &signer,
+                NETWORK,
+            )
+            .await
+            .expect("POST payment flow");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let requests = state.requests.lock().expect("captured request lock");
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert_eq!(request.method, reqwest::Method::POST);
+            assert_eq!(request.body.as_ref(), body.as_slice());
+            assert_eq!(
+                request.headers[axum::http::header::CONTENT_TYPE],
+                "application/json"
+            );
+            assert_eq!(request.headers["x-request-id"], "mpp-post-test");
+            assert_eq!(request.headers["content-digest"], EXPECTED_DIGEST);
+        }
+        assert!(!requests[0]
+            .headers
+            .contains_key(axum::http::header::AUTHORIZATION));
+        let authorization = requests[1]
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .expect("paid retry carries Authorization")
+            .to_str()
+            .expect("authorization is ASCII")
+            .strip_prefix("Payment ")
+            .expect("payment auth scheme");
+        let credential: Credential =
+            decode_base64url_json(authorization).expect("decode paid credential");
+        assert_eq!(
+            credential.challenge.digest.as_deref(),
+            Some(EXPECTED_DIGEST)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mismatched_challenge_digest_is_rejected_before_signing() {
+        let body = b"{\"hello\":\"world\"}".to_vec();
+        let request_b64 =
+            crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
+        let challenge = HeaderValue::from_str(&format!(
+            "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+             intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", \
+             digest=\"sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:\"",
+            expires_in(300)
+        ))
+        .expect("challenge is a valid header");
+        let state = Arc::new(BodyChallengeState {
+            challenge,
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let url = format!(
+            "{}/resource",
+            serve_test_router(
+                Router::new()
+                    .route("/resource", any(handle_body_challenge))
+                    .with_state(state.clone()),
+            )
+            .await
+        );
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let result = client
+            .request_with_payment(
+                &url,
+                reqwest::Method::POST,
+                axum::http::HeaderMap::new(),
+                Some(body.clone()),
+                &signer,
+                NETWORK,
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(MppError::DigestMismatch { ref actual, .. })
+                if actual == &content_digest(&body)
+        ));
+        assert_eq!(
+            state.requests.lock().expect("captured request lock").len(),
+            1,
+            "a mismatched challenge must not cause a paid retry"
+        );
+        assert!(
+            rpc.methods().is_empty(),
+            "mismatch must be rejected before signing"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redirects_are_not_followed_for_unpaid_or_paid_requests() {
+        let destination_hits = Arc::new(AtomicUsize::new(0));
+        let destination_hits_for_route = destination_hits.clone();
+        let destination = serve_test_router(Router::new().route(
+            "/target",
+            any(move || {
+                let hits = destination_hits_for_route.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        ))
+        .await;
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let unpaid_destination = HeaderValue::from_str(&format!("{destination}/target"))
+            .expect("destination URL is a valid header");
+        let unpaid_router = Router::new().route(
+            "/resource",
+            any(move || {
+                let location = unpaid_destination.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, location)],
+                    )
+                }
+            }),
+        );
+        let unpaid_url = format!("{}/resource", serve_test_router(unpaid_router).await);
+        let unpaid_result = client.get_with_payment(&unpaid_url, &signer, NETWORK).await;
+        assert!(
+            matches!(
+                unpaid_result,
+                Err(MppError::UnexpectedStatus { status: 307 })
+            ),
+            "unpaid cross-origin redirect must not be followed: {unpaid_result:?}"
+        );
+        assert_eq!(destination_hits.load(Ordering::SeqCst), 0);
+
+        for header_name in ["Authorization", "Payment-Authorization"] {
+            let request_b64 =
+                crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
+            let challenge = HeaderValue::from_str(&format!(
+                "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+                 intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", header=\"{header_name}\"",
+                expires_in(300)
+            ))
+            .expect("challenge is a valid header");
+            let target = HeaderValue::from_str(&format!("{destination}/target"))
+                .expect("destination URL is a valid header");
+            let router = Router::new().route(
+                "/resource",
+                any(move |headers: axum::http::HeaderMap| {
+                    let challenge = challenge.clone();
+                    let target = target.clone();
+                    async move {
+                        if headers.contains_key(axum::http::header::AUTHORIZATION)
+                            || headers.contains_key("payment-authorization")
+                        {
+                            (
+                                axum::http::StatusCode::TEMPORARY_REDIRECT,
+                                [(axum::http::header::LOCATION, target)],
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::PAYMENT_REQUIRED,
+                                [(axum::http::header::WWW_AUTHENTICATE, challenge)],
+                            )
+                        }
+                    }
+                }),
+            );
+            let url = format!("{}/resource", serve_test_router(router).await);
+            let result = client.get_with_payment(&url, &signer, NETWORK).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(MppError::UnexpectedStatusAfterPayment { status: 307, .. })
+                ),
+                "paid cross-origin redirect must not be followed for {header_name}: {result:?}"
+            );
+            assert_eq!(
+                destination_hits.load(Ordering::SeqCst),
+                0,
+                "the payment credential must not reach the redirected origin for {header_name}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

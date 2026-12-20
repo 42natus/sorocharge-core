@@ -25,14 +25,9 @@ pub struct MppResponseSnapshot {
 pub enum MppError {
     /// The underlying HTTP request itself failed.
     ///
-    /// Audited return sites, all in `client.rs`: `retry_get`, when every
-    /// attempt of the initial `GET` fails at the transport level (`reason`
-    /// names the last attempt), and the paid retry in `get_with_payment`,
-    /// when that request fails to send. Both match this description. One
-    /// deliberate fold-in: `MppClient::new` also returns this variant when
-    /// the `reqwest` client fails to build, because no request can be made
-    /// without it and the caller's remedy (check the HTTP/TLS environment)
-    /// is the same.
+    /// Returned when the initial or paid HTTP request fails to send, or when
+    /// `MppClient::new` cannot construct its underlying `reqwest` client.
+    /// GET convenience requests also retain their bounded retry behavior.
     HttpRequestFailed { reason: String },
     /// The initial, unpaid request responded with neither `402` nor `200`.
     ///
@@ -59,9 +54,14 @@ pub enum MppError {
         reason: String,
         response: Box<MppResponseSnapshot>,
     },
+    /// The caller's request body does not match the digest required by the
+    /// payment challenge.
+    DigestMismatch { expected: String, actual: String },
+    /// The computed Content-Digest could not be represented as an HTTP header.
+    InvalidRequestDigest { reason: String },
     /// A `402` response carried no `WWW-Authenticate: Payment` challenge.
     ///
-    /// Audited: the only return site is `get_with_payment` in `client.rs`,
+    /// Audited: the only return site is `request_with_payment` in `client.rs`,
     /// when a `402` response has no `WWW-Authenticate` header at all. That
     /// matches this description. A `WWW-Authenticate` header that is present
     /// but does not use the `Payment` scheme is reported as
@@ -74,7 +74,7 @@ pub enum MppError {
     /// Audited return sites:
     /// - `header::parse_payment_auth_params`: the header does not start with
     ///   the `Payment` scheme, or an auth-param has no `=`. Matches.
-    /// - `get_with_payment` in `client.rs`: the header value is not valid
+    /// - `request_with_payment` in `client.rs`: the header value is not valid
     ///   visible ASCII, or `id` (missing or empty), `realm`, `method`,
     ///   `intent` or `request` is missing. Matches.
     /// - `settle_credential` in `server.rs`: the credential's echoed
@@ -86,7 +86,7 @@ pub enum MppError {
     /// The challenge named a payment method other than `"stellar"`.
     ///
     /// Audited return sites, carrying the offending method as `method`:
-    /// - `get_with_payment` in `client.rs`, when the `402` challenge's
+    /// - `request_with_payment` in `client.rs`, when the `402` challenge's
     ///   `method` auth-param is not `"stellar"`.
     /// - `settle_credential` in `server.rs`, when the credential's echoed
     ///   `challenge.method` is not `"stellar"`.
@@ -153,7 +153,7 @@ pub enum MppError {
     ///
     /// Returned when:
     /// - building the charge authorization entry (`build_charge_entry`) fails
-    ///   in `MppClient::get_with_payment`;
+    ///   in `MppClient::request_with_payment`;
     /// - signing that entry (`sign_entry`) fails in the same method;
     /// - the [`Signer`](sorocharge_signer::Signer) fails to sign the outer
     ///   transaction hash, in `sign_transaction`. That runs for the
@@ -179,11 +179,11 @@ pub enum MppError {
     ///   signatures list);
     /// - the transaction hash cannot be computed while signing;
     /// - a finished transaction envelope cannot be serialized to base64 XDR,
-    ///   in `MppClient::get_with_payment`.
+    ///   in `MppClient::request_with_payment`.
     ///
     /// It is also returned for two conditions that are not XDR failures but
     /// have no more specific variant: a signer or payer address that is not
-    /// an Ed25519 account (`sign_transaction`; `MppClient::get_with_payment`,
+    /// an Ed25519 account (`sign_transaction`; `MppClient::request_with_payment`,
     /// both on the unsponsored path and in a final check that applies to
     /// every payment; and the server's own signer in sponsored
     /// settlement). These are deliberate fold-ins: such an address has no
@@ -194,6 +194,13 @@ pub enum MppError {
     /// serializing XDR is reported as [`MppError::XdrEncodingFailed`]
     /// instead.
     ///
+    /// Returned when:
+    /// - the credential's `Payload::Transaction` string is not a valid
+    ///   base64 `TransactionEnvelope`, in `MppServer::settle_credential`
+    ///   (pull mode);
+    /// - the `transaction_data` returned by an RPC simulation is not a valid
+    ///   base64 `SorobanTransactionData`, in `MppClient::request_with_payment`
+    ///   (unsponsored flow) and in the server's sponsored settlement.
     /// Returned when the credential's `Payload::Transaction` string is not
     /// a valid base64 `TransactionEnvelope` in pull mode, or when the
     /// client's simulation response contains malformed transaction data.
@@ -273,6 +280,8 @@ pub enum MppError {
     /// This is distinct from [`MppError::RpcFailed`], which reports an RPC
     /// call that returned an error before its deadline.
     RpcTimeout { method: String },
+    /// The fee-paying account's sequence number cannot be incremented.
+    SequenceNumberOverflow,
     /// The pushed transaction hash has already been consumed (replay).
     ///
     /// Returned by `settle_push_mode` in `server.rs` when the caller's replay
@@ -306,6 +315,13 @@ pub enum MppError {
     /// Verification succeeded but the final on-chain transaction status
     /// was `"FAILED"`.
     ///
+    /// Returned by `settle_pull_mode` in `server.rs` when RPC transaction
+    /// submission or polling fails, or when the final on-chain transaction status
+    /// is not `"SUCCESS"`. Sponsored transactions carry a `maxTime` derived
+    /// from the configured RPC timeout, so a failed result does not guarantee
+    /// that the transaction cannot still land before that deadline; it cannot
+    /// land after `maxTime` has passed.
+    /// Audited for issue #308; no mismatch found.
     /// A timeout or RPC error while polling a transaction whose hash is known
     /// is returned as a pending settlement instead; confirmation failure is
     /// not proof that the transaction failed. Errors before RPC returns a hash
@@ -334,6 +350,13 @@ impl fmt::Display for MppError {
             ),
             Self::InvalidReceipt { reason, .. } => {
                 write!(f, "invalid Payment-Receipt header: {reason}")
+            }
+            Self::DigestMismatch { expected, actual } => write!(
+                f,
+                "request content digest mismatch: expected {expected}, got {actual}"
+            ),
+            Self::InvalidRequestDigest { reason } => {
+                write!(f, "invalid request content digest: {reason}")
             }
             Self::MissingChallenge => {
                 write!(
@@ -397,6 +420,12 @@ impl fmt::Display for MppError {
             Self::RpcFailed { reason } => write!(f, "Stellar RPC call failed: {reason}"),
             Self::RpcTimeout { method } => {
                 write!(f, "Stellar RPC call {method} timed out")
+            }
+            Self::SequenceNumberOverflow => {
+                write!(
+                    f,
+                    "fee-paying account sequence number cannot be incremented"
+                )
             }
             Self::HashAlreadyConsumed => write!(f, "transaction hash has already been consumed"),
             Self::ChallengeHMACMismatch => write!(
