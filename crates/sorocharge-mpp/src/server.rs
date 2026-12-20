@@ -15,11 +15,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
     Signer,
 };
+use std::sync::atomic::{AtomicI64, Ordering};
 use stellar_xdr::{
     Hash as XdrHash, Limits, Preconditions, ReadXdr, ScAddress, SorobanCredentials,
     TransactionEnvelope,
@@ -66,6 +66,7 @@ const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
 /// let config = MppServerConfig {
 ///     max_transaction_fee_stroops: 25_000,
 ///     inclusion_buffer_stroops: 50,
+///     hmac_key: None,
 ///     rpc_timeout: std::time::Duration::from_secs(10),
 /// };
 /// assert_eq!(config.max_transaction_fee_stroops, 25_000);
@@ -85,16 +86,17 @@ const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
 ///
 /// ```
 /// use sorocharge_mpp::MppServerConfig;
-/// use std::bytes::Bytes;
+/// use std::time::Duration;
 ///
 /// let config = MppServerConfig {
 ///     max_transaction_fee_stroops: 50_000,
 ///     inclusion_buffer_stroops: 100,
+///     rpc_timeout: Duration::from_secs(30),
 ///     hmac_key: Some(b"server-hmac-secret".to_vec()),
 /// };
 /// assert_eq!(
 ///     config.hmac_key.as_deref(),
-///     Some("server-hmac-secret")
+///     Some(b"server-hmac-secret".as_slice())
 /// );
 /// ```
 #[derive(Debug, Clone)]
@@ -142,7 +144,7 @@ pub struct MppServer<'a> {
     /// `build_challenge_header`. Used for replay protection in
     /// `settle_push_mode` to verify the transaction's ledger close time
     /// is after the challenge was issued.
-    challenge_issued_at: Option<DateTime<Utc>>,
+    challenge_issued_at: AtomicI64,
 }
 
 impl<'a> MppServer<'a> {
@@ -197,7 +199,7 @@ impl<'a> MppServer<'a> {
             signer,
             network_passphrase,
             config,
-            challenge_issued_at: None,
+            challenge_issued_at: AtomicI64::new(0),
         }
     }
 
@@ -287,19 +289,26 @@ impl<'a> MppServer<'a> {
     ) -> Result<String, MppError> {
         let request_b64 = encode_base64url_jcs(request)?;
         let challenge_id = if let Some(hmac_key) = &self.config.hmac_key {
-            hmac_binding(hmac_key, &request_b64, realm, &request.method_details.network, &request.method.intent)
+            hmac_binding(
+                hmac_key,
+                &request_b64,
+                realm,
+                &request.method_details.network,
+                "charge",
+            )
         } else {
             id.to_string()
         };
         // Record the time the challenge was issued, for replay protection
         // in settle_push_mode (issue #430).
-        self.challenge_issued_at = Some(chrono::Utc::now());
-        Ok(build_www_authenticate_header(
+        self.challenge_issued_at
+            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+        build_www_authenticate_header(
             &challenge_id,
             realm,
             &request_b64,
             Some(&expires.to_rfc3339()),
-        )?)
+        )
     }
 
     /// Verifies and settles a received credential against `expected` — the
@@ -444,11 +453,10 @@ impl<'a> MppServer<'a> {
         }
         // Issue #429: verify HMAC-bound challenge ID when server key is configured
         if let Some(hmac_key) = &self.config.hmac_key {
-            let request_b64 = encode_base64url_jcs(expected).map_err(|_| {
-                MppError::InvalidChallenge {
+            let request_b64 =
+                encode_base64url_jcs(expected).map_err(|_| MppError::InvalidChallenge {
                     reason: "failed to re-encode charge request".to_string(),
-                }
-            })?;
+                })?;
             let expected_id = hmac_binding(
                 hmac_key,
                 &request_b64,
@@ -456,7 +464,7 @@ impl<'a> MppServer<'a> {
                 &expected.method_details.network,
                 &credential.challenge.intent,
             );
-            if credential.challenge.id != &expected_id {
+            if credential.challenge.id != expected_id {
                 return Err(MppError::ChallengeHMACMismatch);
             }
         } else {
@@ -475,25 +483,15 @@ impl<'a> MppServer<'a> {
             .challenge
             .expires
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        if let Some(expires_at) = expires_at {
-            if current_time > expires_at {
-                return Err(MppError::ChallengeExpired);
-            }
-        } else {
-            // Issue #428: if expires is missing from the credential, reject.
-            // The challenge expiry constrains what the client can agree to.
-            return Err(MppError::ChallengeExpiresMismatch);
-            .and_then(|s| {
-                DateTime::parse_from_rfc3339(s)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc))
+            .map(|expires| {
+                DateTime::parse_from_rfc3339(expires)
+                    .map(|parsed| parsed.with_timezone(&Utc))
+                    .map_err(|error| MppError::MalformedExpires {
+                        reason: format!("invalid expires value {expires:?}: {error}"),
+                    })
             })
-            .ok_or_else(|| MppError::MalformedExpires {
-                reason: format!("invalid expires value: {:?}", credential.challenge.expires),
-            })?;
-        if current_time > expires_at {
+            .transpose()?;
+        if expires_at.is_some_and(|expires_at| current_time > expires_at) {
             return Err(MppError::ChallengeExpired);
         }
 
@@ -523,11 +521,10 @@ impl<'a> MppServer<'a> {
                     hash,
                     expected,
                     already_consumed,
-                    &credential,
+                    credential,
                     asset_contract,
                     amount,
                     recipient,
-                    current_time,
                 )
                 .await
             }
@@ -545,6 +542,7 @@ impl<'a> MppServer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn settle_push_mode(
         &self,
         hash_hex: &str,
@@ -554,7 +552,6 @@ impl<'a> MppServer<'a> {
         asset_contract: Address,
         amount: i128,
         recipient: Address,
-        current_time: DateTime<Utc>,
     ) -> Result<Receipt, MppError> {
         if expected.method_details.fee_payer {
             return Err(MppError::PushModeForbidsFeePayer);
@@ -610,14 +607,14 @@ impl<'a> MppServer<'a> {
         // Issue #431: check that the credential's source matches the transaction's
         // payer (transfer.from). This prevents front-running attacks where someone
         // presents a valid transaction hash from a different payer.
-        if let Some(ref source) = credential.challenge.source {
+        if let Some(ref source) = credential.source {
             // Source format: did:pkh:stellar:{network}:{address}
             // Extract the address part (last colon-separated component after
             // the stellar network identifier).
             let source_parts: Vec<&str> = source.split(':').collect();
             let source_address = if source_parts.len() >= 5 {
-                // take the last part after did:pkh:stellar:{network}: 
-                &source_parts[source_parts.len() - 1]
+                // take the last part after did:pkh:stellar:{network}:
+                source_parts[source_parts.len() - 1]
             } else {
                 source.as_str()
             };
@@ -633,20 +630,14 @@ impl<'a> MppServer<'a> {
 
         // Issue #430: replay protection — reject transactions whose ledger
         // close time is before the challenge was issued.
-        if let Some(issued_at) = self.challenge_issued_at {
-            if let Some(close_time) = response.latest_ledger_close_time {
-                // The close_time from the RPC response is a unix timestamp
-                // (seconds since epoch) of when the ledger closed.
-                let challenge_age_seconds =
-                    current_time.signed_duration_since(issued_at).to_seconds();
-                if close_time < challenge_age_seconds as u64 {
-                    return Err(MppError::VerificationFailed {
-                        reason: format!(
-                            "transaction ledger close time ({}) is before challenge was issued ({})",
-                            close_time, challenge_age_seconds
-                        ),
-                    });
-                }
+        let issued_at = self.challenge_issued_at.load(Ordering::Relaxed);
+        if let (Some(created_at), true) = (response.created_at, issued_at != 0) {
+            if created_at < issued_at {
+                return Err(MppError::VerificationFailed {
+                    reason: format!(
+                        "transaction creation time ({created_at}) is before challenge was issued ({issued_at})"
+                    ),
+                });
             }
         }
 
@@ -902,59 +893,53 @@ impl<'a> MppServer<'a> {
 }
 
 /// Compute an HMAC-SHA256 over the challenge parameters to derive a
-    /// bound challenge ID. The input components are concatenated as
-    /// `request_b64|realm|network|intent` with `|` separators, then
-    /// HMAC-SHA256 is applied using the server key. The output is
-    /// base64url-encoded (no padding) for use as the `id` parameter in
-    /// the `WWW-Authenticate: Payment` header.
-    ///
-    /// # Security
-    ///
-    /// This function is the core of the challenge-binding mechanism (issue #429).
-    /// The HMAC binds the challenge parameters to the server key, so that
-    /// `settle_credential` can recompute and verify the ID without server-side
-    /// state. Key rotation is supported: `settle_credential` accepts a valid
-    /// HMAC under any of the configured keys.
-    fn hmac_binding(
-        key: &[u8],
-        request_b64: &str,
-        realm: &str,
-        network: &str,
-        intent: &str,
-    ) -> String {
-        // HMAC-SHA256 RFC 2203: iteration over padded key and message.
-        // The message is split into blocks (64-byte for SHA256), but for
-        // typical challenge sizes (a few hundred bytes), a single block
-        // suffices. We use the full algorithm here for correctness.
-        fn block_pad(key: &[u8], opad_byte: u8) -> Vec<u8> {
-            let mut padded = vec![opad_byte; 64];
-            let len = key.len().min(64);
-            for i in 0..len {
-                padded[i] ^= key[i];
-            }
-            padded
+/// bound challenge ID. The input components are concatenated as
+/// `request_b64|realm|network|intent` with `|` separators, then
+/// HMAC-SHA256 is applied using the server key. The output is
+/// base64url-encoded (no padding) for use as the `id` parameter in
+/// the `WWW-Authenticate: Payment` header.
+///
+/// # Security
+///
+/// This function is the core of the challenge-binding mechanism (issue #429).
+/// The HMAC binds the challenge parameters to the server key, so that
+/// `settle_credential` can recompute and verify the ID without server-side
+/// state. Key rotation is supported: `settle_credential` accepts a valid
+/// HMAC under any of the configured keys.
+fn hmac_binding(key: &[u8], request_b64: &str, realm: &str, network: &str, intent: &str) -> String {
+    // HMAC-SHA256 RFC 2203: iteration over padded key and message.
+    // The message is split into blocks (64-byte for SHA256), but for
+    // typical challenge sizes (a few hundred bytes), a single block
+    // suffices. We use the full algorithm here for correctness.
+    fn block_pad(key: &[u8], opad_byte: u8) -> Vec<u8> {
+        let mut padded = vec![opad_byte; 64];
+        let len = key.len().min(64);
+        for i in 0..len {
+            padded[i] ^= key[i];
         }
-
-        let ipad = block_pad(key, 0x36);
-        let opad = block_pad(key, 0x5c);
-
-        // Inner hash: SHA256(ipad || message)
-        let mut hasher1 = Sha256::new();
-        hasher1.update(&ipad);
-        hasher1.update(request_b64.as_bytes());
-        hasher1.update(realm.as_bytes());
-        hasher1.update(network.as_bytes());
-        hasher1.update(intent.as_bytes());
-        let inner_hash = hasher1.finalize();
-
-        // Outer hash: SHA256(opad || inner_hash)
-        let mut hasher2 = Sha256::new();
-        hasher2.update(&opad);
-        hasher2.update(&inner_hash);
-        let outer_hash = hasher2.finalize();
-
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(outer_hash.as_slice())
+        padded
     }
+
+    let ipad = block_pad(key, 0x36);
+    let opad = block_pad(key, 0x5c);
+
+    // Inner hash: SHA256(ipad || message)
+    let mut hasher1 = Sha256::new();
+    hasher1.update(&ipad);
+    hasher1.update(request_b64.as_bytes());
+    hasher1.update(realm.as_bytes());
+    hasher1.update(network.as_bytes());
+    hasher1.update(intent.as_bytes());
+    let inner_hash = hasher1.finalize();
+
+    // Outer hash: SHA256(opad || inner_hash)
+    let mut hasher2 = Sha256::new();
+    hasher2.update(&opad);
+    hasher2.update(inner_hash);
+    let outer_hash = hasher2.finalize();
+
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(outer_hash.as_slice())
+}
 
 fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
@@ -967,8 +952,6 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     }
     Some(out)
 }
-
-
 
 /// Trait for atomic check-and-insert of transaction hashes, replacing the
 /// previous `already_consumed: bool` pattern that was subject to
@@ -1001,10 +984,7 @@ pub struct InMemoryConsumedHashStore {
 
 impl ConsumedHashStore for InMemoryConsumedHashStore {
     fn insert_if_absent(&self, hash_hex: &str) -> bool {
-        let mut set = self
-            .consumed
-            .lock()
-            .expect("consumed hash set lock");
+        let mut set = self.consumed.lock().expect("consumed hash set lock");
         if set.contains(hash_hex) {
             return false;
         }

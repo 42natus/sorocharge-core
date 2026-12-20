@@ -367,7 +367,8 @@ async fn handle_resource(
             &state.realm,
             &request_b64,
             state.expires.as_deref(),
-        );
+        )
+        .expect("encode the payment challenge");
         let mut out = HeaderMap::new();
         out.insert(
             header::WWW_AUTHENTICATE,

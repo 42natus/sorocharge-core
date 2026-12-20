@@ -142,17 +142,13 @@ pub(crate) fn parse_payment_auth_params(
 /// Control characters (0x00-0x1F, 0x7F) are rejected since they must not
 /// appear unescaped in a quoted-string.
 fn escape_quoted_string(value: &str) -> Result<String, MppError> {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('\"', "\\\"");
+    let escaped = value.replace('\\', "\\\\").replace('\"', "\\\"");
     // Check for control characters that cannot appear in a quoted-string.
     // We scan the original value; any byte < 0x20 or == 0x7F is invalid.
     for byte in value.as_bytes() {
         if *byte < 0x20 || *byte == 0x7F {
             return Err(MppError::InvalidChallenge {
-                reason: format!(
-                    "control character in quoted-string value: `{value}`"
-                ),
+                reason: format!("control character in quoted-string value: `{value}`"),
             });
         }
     }
@@ -237,7 +233,8 @@ mod tests {
             "api.example.com",
             "eyJhbW91bnQiOiIxMDAwIn0",
             Some("2025-01-15T12:05:00Z"),
-        );
+        )
+        .unwrap();
         let params = parse_payment_auth_params(&header).unwrap();
         assert_eq!(params.get("id").unwrap(), "abc123");
         assert_eq!(params.get("realm").unwrap(), "api.example.com");

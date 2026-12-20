@@ -23,7 +23,7 @@ mod test_util;
 
 pub use client::{MppClient, MppResponse};
 pub use error::{MppError, MppResponseSnapshot};
-pub use server::{MppServer, MppServerConfig};
+pub use server::{ConsumedHashStore, InMemoryConsumedHashStore, MppServer, MppServerConfig};
 pub use types::{
     Challenge, ChargeRequest, Credential, MethodDetails, Payload, Receipt, MAX_DESCRIPTION_LEN,
     MAX_REALM_LEN, MAX_TRANSACTION_LEN,
