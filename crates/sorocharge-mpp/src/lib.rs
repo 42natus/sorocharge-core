@@ -15,6 +15,7 @@ mod header;
 mod network;
 mod rpc;
 mod server;
+mod time;
 mod tx;
 mod types;
 
@@ -22,11 +23,14 @@ mod types;
 mod test_util;
 
 pub use client::{MppClient, MppResponse};
+pub use error::{MppError, MppErrorResponse, MppResponseSnapshot, ProblemDetails};
+pub use header::encode_receipt_header;
+pub use client::{MppClient, MppPaymentMode, MppResponse};
 pub use error::{MppError, MppResponseSnapshot};
 pub use server::{ConsumedHashStore, InMemoryConsumedHashStore, MppServer, MppServerConfig};
 pub use types::{
-    Challenge, ChargeRequest, Credential, MethodDetails, Payload, Receipt, MAX_DESCRIPTION_LEN,
-    MAX_REALM_LEN, MAX_TRANSACTION_LEN,
+    Challenge, ChargeRequest, Credential, MethodDetails, Payload, PendingSettlement, Receipt,
+    SettlementOutcome, SettlementStatus, MAX_DESCRIPTION_LEN, MAX_REALM_LEN, MAX_TRANSACTION_LEN,
 };
 
 /// Internal wire-format entry points exposed on a public path solely so this
@@ -37,6 +41,9 @@ pub use types::{
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
+    pub use crate::header::{
+        build_www_authenticate_header as build_challenge_header, parse_payment_auth_params,
+    };
     pub use crate::tx::{parse_payment_transaction, TransferArgs};
 
     /// Maximum raw XDR bytes accepted by the transaction-envelope decoder.

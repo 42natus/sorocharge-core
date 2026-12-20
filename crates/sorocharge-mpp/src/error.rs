@@ -1,5 +1,6 @@
 use core::fmt;
 
+use serde::Serialize;
 use sorocharge_signer::{Address, SorochargeError};
 
 /// HTTP response data retained when a response cannot be interpreted as a
@@ -200,14 +201,20 @@ pub enum MppError {
     /// - the `transaction_data` returned by an RPC simulation is not a valid
     ///   base64 `SorobanTransactionData`, in `MppClient::request_with_payment`
     ///   (unsponsored flow) and in the server's sponsored settlement.
+    /// Returned when the credential's `Payload::Transaction` string is not
+    /// a valid base64 `TransactionEnvelope` in pull mode, or when the
+    /// client's simulation response contains malformed transaction data.
     ///
-    /// The first case is untrusted input from the payer; the other two are
-    /// RPC responses. Malformed JSON, base64url or challenge parameters are
+    /// The pull-mode case is untrusted input from the payer. Malformed
+    /// JSON, base64url or challenge parameters are
     /// reported as [`MppError::InvalidChallenge`] or
     /// [`MppError::InvalidChargeRequest`], not this variant, and a
     /// structurally valid envelope of the wrong shape is
     /// [`MppError::UnexpectedTransactionShape`].
     XdrDecodingFailed { reason: String },
+    /// Stellar RPC returned malformed XDR while processing a server-side
+    /// request. This is a server failure, not an invalid payer payload.
+    RpcResponseDecodingFailed { method: String, reason: String },
     /// A push-mode (`Payload::Hash`) credential's transaction hash is not a
     /// 64-character hex string encoding 32 bytes.
     ///
@@ -305,7 +312,8 @@ pub enum MppError {
     /// `max_transaction_fee_stroops` ceiling, as no separate error variant exists.
     /// Audited for issue #307.
     VerificationFailed { reason: String },
-    /// Verification succeeded but on-chain settlement failed.
+    /// Verification succeeded but the final on-chain transaction status
+    /// was `"FAILED"`.
     ///
     /// Returned by `settle_pull_mode` in `server.rs` when RPC transaction
     /// submission or polling fails, or when the final on-chain transaction status
@@ -314,7 +322,19 @@ pub enum MppError {
     /// that the transaction cannot still land before that deadline; it cannot
     /// land after `maxTime` has passed.
     /// Audited for issue #308; no mismatch found.
+    /// A timeout or RPC error while polling a transaction whose hash is known
+    /// is returned as a pending settlement instead; confirmation failure is
+    /// not proof that the transaction failed. Errors before RPC returns a hash
+    /// use [`MppError::SettlementUnknown`].
     SettlementFailed { reason: String },
+    /// `sendTransaction` timed out or failed before RPC returned a transaction hash.
+    ///
+    /// The transaction may have been accepted despite the missing response.
+    /// Callers must not treat this as proof of failure or blindly submit the
+    /// same payment again; unlike
+    /// [`crate::types::SettlementOutcome::Pending`], there is no transaction
+    /// hash available for status polling.
+    SettlementUnknown { reason: String },
 }
 
 impl fmt::Display for MppError {
@@ -378,6 +398,9 @@ impl fmt::Display for MppError {
             Self::Signing(e) => write!(f, "signing failed: {e}"),
             Self::XdrEncodingFailed { reason } => write!(f, "XDR encoding failed: {reason}"),
             Self::XdrDecodingFailed { reason } => write!(f, "XDR decoding failed: {reason}"),
+            Self::RpcResponseDecodingFailed { method, reason } => {
+                write!(f, "{method} returned invalid XDR: {reason}")
+            }
             Self::InvalidCredential { reason } => write!(f, "invalid credential: {reason}"),
             Self::UnexpectedTransactionShape { reason } => {
                 write!(f, "unexpected transaction shape: {reason}")
@@ -423,14 +446,365 @@ impl fmt::Display for MppError {
             ),
             Self::VerificationFailed { reason } => write!(f, "verification failed: {reason}"),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
+            Self::SettlementUnknown { reason } => {
+                write!(f, "settlement status is unknown: {reason}")
+            }
         }
     }
 }
 
 impl std::error::Error for MppError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProblemMapping {
+    pub(crate) slug: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) status: u16,
+    pub(crate) fresh_challenge: bool,
+}
+
+/// RFC 9457 problem details for an MPP HTTP error response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProblemDetails {
+    /// Canonical problem type URI from the Payment Authentication scheme.
+    #[serde(rename = "type")]
+    pub type_uri: String,
+    /// Short, human-readable summary of the problem type.
+    pub title: String,
+    /// HTTP status code for this occurrence.
+    pub status: u16,
+    /// Human-readable description of this specific error.
+    pub detail: String,
+}
+
+/// HTTP response components for an MPP payment error.
+///
+/// The caller should serialize [`Self::problem`] as
+/// `application/problem+json`. When present, `www_authenticate` is a fresh
+/// `Payment` challenge that must be included in the response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MppErrorResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Fresh `WWW-Authenticate: Payment` header value, when required.
+    pub www_authenticate: Option<String>,
+    /// RFC 9457 response body.
+    pub problem: ProblemDetails,
+}
+
+impl MppError {
+    pub(crate) fn problem_mapping(&self) -> ProblemMapping {
+        let (slug, title, status, fresh_challenge) = match self {
+            Self::UnsupportedMethod { .. } => (
+                "method-unsupported",
+                "Payment Method Unsupported",
+                400,
+                false,
+            ),
+            Self::InvalidChargeRequest { .. }
+            | Self::MalformedExpires { .. }
+            | Self::UnsupportedIntent { .. }
+            | Self::UnsupportedNetwork { .. } => ("bad-request", "Bad Request", 400, false),
+            Self::ChallengeExpired => ("payment-expired", "Payment Expired", 402, true),
+            Self::InvalidChallenge { .. }
+            | Self::ChallengeHMACMismatch
+            | Self::ChallengeIDMismatch
+            | Self::ChallengeRealmMismatch
+            | Self::ChallengeExpiresMismatch => {
+                ("invalid-challenge", "Invalid Payment Challenge", 402, true)
+            }
+            Self::InvalidCredential { .. } | Self::XdrDecodingFailed { .. } => {
+                ("invalid-payload", "Invalid Payment Payload", 402, true)
+            }
+            Self::ForbiddenCredentialType
+            | Self::HashAlreadyConsumed
+            | Self::PushModeForbidsFeePayer
+            | Self::ServerAddressConflict
+            | Self::UnexpectedTransactionShape { .. }
+            | Self::VerificationFailed { .. } => (
+                "verification-failed",
+                "Payment Verification Failed",
+                402,
+                true,
+            ),
+            Self::SettlementFailed { .. } => {
+                ("settlement-failed", "Payment Settlement Failed", 402, true)
+            }
+            Self::HttpRequestFailed { .. }
+            | Self::UnexpectedStatus { .. }
+            | Self::UnexpectedStatusAfterPayment { .. }
+            | Self::InvalidReceipt { .. }
+            | Self::MissingChallenge
+            | Self::FeeExceedsCeiling { .. }
+            | Self::AmountExceedsMax { .. }
+            | Self::CurrencyNotAllowed { .. }
+            | Self::RecipientNotAllowed { .. }
+            | Self::Signing(_)
+            | Self::XdrEncodingFailed { .. }
+            | Self::RpcResponseDecodingFailed { .. }
+            | Self::RpcFailed { .. }
+            | Self::RpcTimeout { .. }
+            | Self::SettlementUnknown { .. } => (
+                "internal-payment-error",
+                "Internal Payment Error",
+                500,
+                false,
+            ),
+        };
+        ProblemMapping {
+            slug,
+            title,
+            status,
+            fresh_challenge,
+        }
+    }
+
+    /// Maps this error to the Payment Authentication scheme's RFC 9457
+    /// problem type. Client-only errors and unclassified server errors
+    /// conservatively fall back to `internal-payment-error`.
+    pub fn to_problem_details(&self) -> ProblemDetails {
+        let mapping = self.problem_mapping();
+        ProblemDetails {
+            type_uri: format!("https://paymentauth.org/problems/{}", mapping.slug),
+            title: mapping.title.to_string(),
+            status: mapping.status,
+            detail: self.to_string(),
+        }
+    }
+}
+
 impl From<SorochargeError> for MppError {
     fn from(e: SorochargeError) -> Self {
         Self::Signing(e)
+    }
+}
+
+#[cfg(test)]
+mod problem_details_tests {
+    use super::*;
+
+    #[test]
+    fn every_error_maps_to_a_spec_problem_type_and_status() {
+        let address: Address = "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH"
+            .parse()
+            .expect("valid contract address");
+        let snapshot = || MppResponseSnapshot {
+            status: 200,
+            headers: reqwest::header::HeaderMap::new(),
+            body: None,
+            body_read_error: None,
+        };
+        let cases = [
+            (
+                MppError::HttpRequestFailed {
+                    reason: "test".into(),
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::UnexpectedStatus { status: 500 },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::UnexpectedStatusAfterPayment {
+                    status: 500,
+                    problem: None,
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::InvalidReceipt {
+                    reason: "test".into(),
+                    response: Box::new(snapshot()),
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (MppError::MissingChallenge, "internal-payment-error", 500),
+            (
+                MppError::InvalidChallenge {
+                    reason: "test".into(),
+                },
+                "invalid-challenge",
+                402,
+            ),
+            (
+                MppError::UnsupportedMethod {
+                    method: "unknown".into(),
+                },
+                "method-unsupported",
+                400,
+            ),
+            (
+                MppError::UnsupportedIntent {
+                    intent: "unknown".into(),
+                },
+                "bad-request",
+                400,
+            ),
+            (
+                MppError::InvalidChargeRequest {
+                    reason: "test".into(),
+                },
+                "bad-request",
+                400,
+            ),
+            (
+                MppError::UnsupportedNetwork {
+                    network: "unknown".into(),
+                },
+                "bad-request",
+                400,
+            ),
+            (MppError::ChallengeExpired, "payment-expired", 402),
+            (
+                MppError::FeeExceedsCeiling {
+                    fee_stroops: 1,
+                    ceiling_stroops: 0,
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::AmountExceedsMax {
+                    requested: 2,
+                    maximum: 1,
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::CurrencyNotAllowed {
+                    asset: address.clone(),
+                    allowed: vec![],
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::RecipientNotAllowed {
+                    recipient: address.clone(),
+                    allowed: vec![],
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::MalformedExpires {
+                    reason: "test".into(),
+                },
+                "bad-request",
+                400,
+            ),
+            (
+                MppError::Signing(SorochargeError::InvalidAddress {
+                    strkey: "bad".into(),
+                }),
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::XdrEncodingFailed {
+                    reason: "test".into(),
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::XdrDecodingFailed {
+                    reason: "test".into(),
+                },
+                "invalid-payload",
+                402,
+            ),
+            (
+                MppError::RpcResponseDecodingFailed {
+                    method: "simulateTransaction".into(),
+                    reason: "test".into(),
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::InvalidCredential {
+                    reason: "test".into(),
+                },
+                "invalid-payload",
+                402,
+            ),
+            (
+                MppError::UnexpectedTransactionShape {
+                    reason: "test".into(),
+                },
+                "verification-failed",
+                402,
+            ),
+            (
+                MppError::ForbiddenCredentialType,
+                "verification-failed",
+                402,
+            ),
+            (
+                MppError::PushModeForbidsFeePayer,
+                "verification-failed",
+                402,
+            ),
+            (MppError::ServerAddressConflict, "verification-failed", 402),
+            (
+                MppError::RpcFailed {
+                    reason: "test".into(),
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (
+                MppError::RpcTimeout {
+                    method: "test".into(),
+                },
+                "internal-payment-error",
+                500,
+            ),
+            (MppError::HashAlreadyConsumed, "verification-failed", 402),
+            (MppError::ChallengeHMACMismatch, "invalid-challenge", 402),
+            (MppError::ChallengeIDMismatch, "invalid-challenge", 402),
+            (MppError::ChallengeRealmMismatch, "invalid-challenge", 402),
+            (MppError::ChallengeExpiresMismatch, "invalid-challenge", 402),
+            (
+                MppError::VerificationFailed {
+                    reason: "test".into(),
+                },
+                "verification-failed",
+                402,
+            ),
+            (
+                MppError::SettlementFailed {
+                    reason: "test".into(),
+                },
+                "settlement-failed",
+                402,
+            ),
+            (
+                MppError::SettlementUnknown {
+                    reason: "test".into(),
+                },
+                "internal-payment-error",
+                500,
+            ),
+        ];
+
+        for (error, slug, status) in cases {
+            let problem = error.to_problem_details();
+            assert_eq!(
+                problem.type_uri,
+                format!("https://paymentauth.org/problems/{slug}"),
+                "wrong problem type for {error:?}"
+            );
+            assert_eq!(problem.status, status, "wrong status for {error:?}");
+            assert!(!problem.title.is_empty());
+            assert!(!problem.detail.is_empty());
+        }
     }
 }

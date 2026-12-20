@@ -18,6 +18,7 @@ use crate::error::MppError;
 use crate::header::{decode_base64url_json, encode_base64url_jcs};
 use crate::network::caip2_for_passphrase;
 use crate::rpc::call_with_timeout;
+use crate::time::{now_unix_seconds, parse_rfc3339};
 use crate::tx::{build_sponsored_envelope, build_unsponsored_transaction, sign_transaction};
 use crate::types::{Challenge, ChargeRequest, Credential, Payload, Receipt};
 
@@ -41,6 +42,18 @@ pub struct MppClientConfig {
     /// Maximum amount (in base units) that the payer will authorize.
     /// Transactions exceeding this amount are rejected.
     pub max_amount: i128,
+    /// Which credential payload mode the payer should use for fee-payer=false
+    /// challenges. Pull remains the default for backward compatibility.
+    pub payment_mode: MppPaymentMode,
+}
+
+/// The MPP credential payload mode selected by a payer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MppPaymentMode {
+    /// The payer signs and returns a transaction for the server to submit.
+    Pull,
+    /// The payer submits the transaction and returns its transaction hash.
+    Push,
 }
 
 impl Default for MppClientConfig {
@@ -50,14 +63,19 @@ impl Default for MppClientConfig {
             max_transaction_fee_stroops: 50_000,
             inclusion_buffer_stroops: 100,
             max_amount: i128::MAX,
+            payment_mode: MppPaymentMode::Pull,
         }
     }
 }
 
-fn parse_expires(expires: Option<&str>) -> Result<DateTime<Utc>, MppError> {
-    let default = Utc::now() + chrono::Duration::seconds(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
+fn parse_expires(expires: Option<&str>) -> Result<u64, MppError> {
+    let default = now_unix_seconds()
+        .saturating_add(u64::try_from(DEFAULT_CHALLENGE_EXPIRY_SECONDS).unwrap_or(300));
     match expires {
         None => Ok(default),
+        Some(s) => parse_rfc3339(s).ok_or_else(|| MppError::InvalidChallenge {
+            reason: format!("malformed expires field: expected RFC 3339 timestamp, got: {s}"),
+        }),
         Some(s) => DateTime::parse_from_rfc3339(s)
             .ok()
             .map(|dt| dt.with_timezone(&Utc))
@@ -70,6 +88,8 @@ fn parse_expires(expires: Option<&str>) -> Result<DateTime<Utc>, MppError> {
 /// Finds a `Payment` challenge among zero or more `WWW-Authenticate` headers.
 /// Method and intent support are checked after parsing so callers receive
 /// their specific unsupported-method or unsupported-intent errors.
+/// Returns the first payment challenge's parsed params so the caller can
+/// report unsupported methods and intents distinctly from a missing challenge.
 pub(crate) fn find_payment_challenge(
     www_authenticate_headers: &[reqwest::header::HeaderValue],
 ) -> Result<BTreeMap<String, String>, MppError> {
@@ -78,14 +98,13 @@ pub(crate) fn find_payment_challenge(
             Ok(s) => s,
             Err(_) => continue,
         };
-        // RFC 9110: compare case-insensitively; only process Payment schemes
         if !header_str.to_lowercase().starts_with("payment") {
             continue;
         }
+        return crate::header::parse_payment_auth_params(header_str);
         let params = crate::header::parse_payment_auth_params(header_str)?;
         return Ok(params);
     }
-    Err(MppError::MissingChallenge)
 }
 
 /// Retries an HTTP GET request with bounded backoff for transient failures.
@@ -331,7 +350,7 @@ impl<'a> MppClient<'a> {
     /// #     };
     /// #     let request = base64::engine::general_purpose::URL_SAFE_NO_PAD
     /// #         .encode(serde_json::to_vec(&charge)?);
-    /// #     let expires = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+    /// #     let expires = "2099-01-01T00:00:00Z";
     /// #     let challenge = format!(
     /// #         "Payment id=\"example\", realm=\"api.example.com\", method=\"stellar\", \
     /// #          intent=\"charge\", request=\"{request}\", expires=\"{expires}\""
@@ -504,6 +523,7 @@ impl<'a> MppClient<'a> {
             .headers()
             .get_all(reqwest::header::WWW_AUTHENTICATE)
             .into_iter()
+            .iter()
             .cloned()
             .collect();
         let params = find_payment_challenge(&www_authenticate)?;
@@ -568,7 +588,8 @@ impl<'a> MppClient<'a> {
         }
 
         let expires_at = parse_expires(expires.as_deref())?;
-        if expires_at <= Utc::now() {
+        let now = now_unix_seconds();
+        if expires_at <= now {
             return Err(MppError::ChallengeExpired);
         }
 
@@ -582,7 +603,7 @@ impl<'a> MppClient<'a> {
         )
         .await?
         .sequence;
-        let seconds_until_expiry = (expires_at - Utc::now()).num_seconds().max(0) as u64;
+        let seconds_until_expiry = expires_at.saturating_sub(now);
         // Half the spec's allowance. The server re-derives its bound from its own
         // clock and the live ledger; if ledgers close slower than the 5s default,
         // a full-allowance expiry fails that check. The margin keeps the
@@ -599,19 +620,32 @@ impl<'a> MppClient<'a> {
             // against valid_until_ledger will catch any genuine overflow.
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
 
-        let asset_contract =
+        let asset_contract: sorocharge_signer::Address =
             charge_request
                 .currency
                 .parse()
                 .map_err(|_| MppError::InvalidChargeRequest {
                     reason: format!("invalid currency address: {}", charge_request.currency),
                 })?;
+        if !matches!(asset_contract, ScAddress::Contract(_)) {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!(
+                    "currency must be a contract address: {}",
+                    charge_request.currency
+                ),
+            });
+        }
         let amount = charge_request
             .amount
             .parse()
             .map_err(|_| MppError::InvalidChargeRequest {
                 reason: format!("invalid amount: {}", charge_request.amount),
             })?;
+        if amount <= 0 {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!("amount must be positive: {}", charge_request.amount),
+            });
+        }
         let recipient =
             charge_request
                 .recipient
@@ -619,6 +653,14 @@ impl<'a> MppClient<'a> {
                 .map_err(|_| MppError::InvalidChargeRequest {
                     reason: format!("invalid recipient address: {}", charge_request.recipient),
                 })?;
+        if !matches!(recipient, ScAddress::Account(_) | ScAddress::Contract(_)) {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!(
+                    "recipient must be a Stellar account or contract address: {}",
+                    charge_request.recipient
+                ),
+            });
+        }
         let params_ = ChargeParams {
             asset_contract,
             amount,
@@ -654,7 +696,7 @@ impl<'a> MppClient<'a> {
             )
             .await?;
             let next_seq = stellar_xdr::SequenceNumber(account.seq_num.0 + 1);
-            let max_time_unix = u64::try_from(expires_at.timestamp()).unwrap_or(0);
+            let max_time_unix = expires_at;
 
             let draft_tx = build_unsponsored_transaction(
                 &params_,
@@ -730,12 +772,33 @@ impl<'a> MppClient<'a> {
             )?;
             let network_id = network_id_hash(network_passphrase);
             let signed_envelope = sign_transaction(final_tx, signer, network_id)?;
-            let transaction = signed_envelope.to_xdr_base64(Limits::none()).map_err(|e| {
-                MppError::XdrEncodingFailed {
-                    reason: e.to_string(),
+            if self.config.payment_mode == crate::MppPaymentMode::Push {
+                let response = call_with_timeout(
+                    self.rpc_timeout,
+                    "sendTransaction",
+                    self.rpc.send_transaction_polling(&signed_envelope),
+                    |error| MppError::SettlementFailed {
+                        reason: error.to_string(),
+                    },
+                )
+                .await?;
+                if response.status != "SUCCESS" {
+                    return Err(MppError::SettlementFailed {
+                        reason: response.status,
+                    });
                 }
-            })?;
-            Payload::Transaction { transaction }
+                let hash = response.tx_hash.ok_or_else(|| MppError::SettlementFailed {
+                    reason: "successful push submission returned no transaction hash".to_string(),
+                })?;
+                Payload::Hash { hash }
+            } else {
+                let transaction = signed_envelope.to_xdr_base64(Limits::none()).map_err(|e| {
+                    MppError::XdrEncodingFailed {
+                        reason: e.to_string(),
+                    }
+                })?;
+                Payload::Transaction { transaction }
+            }
         };
 
         let ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(_))) = params_.payer
@@ -836,7 +899,13 @@ mod tests {
     }
 
     fn expires_in(seconds: i64) -> String {
-        (Utc::now() + ChronoDuration::seconds(seconds)).to_rfc3339()
+        let now = crate::time::now_unix_seconds();
+        let timestamp = if seconds >= 0 {
+            now.saturating_add(seconds as u64)
+        } else {
+            now.saturating_sub(seconds.unsigned_abs())
+        };
+        crate::time::format_rfc3339(timestamp)
     }
 
     fn transaction_from(credential: &Credential) -> TransactionEnvelope {
@@ -1161,7 +1230,7 @@ mod tests {
             MuxedAccount::Ed25519(Uint256([0u8; 32])),
             "sponsored transactions must use the all-zeros placeholder source"
         );
-        assert_eq!(v1.tx.seq_num.0, 0);
+        assert_eq!(v1.tx.seq_num.0, 1);
         assert_eq!(v1.tx.fee, 0);
         // The sponsored path never needs the payer's account or a simulation.
         assert_eq!(rpc.methods(), vec!["getLatestLedger"]);
@@ -1388,6 +1457,44 @@ mod tests {
         assert_eq!(
             rpc.methods(),
             vec!["getLatestLedger", "getLedgerEntries", "simulateTransaction"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn push_mode_submits_and_presents_the_transaction_hash() {
+        let resource = MockResource::spawn(charge_request(false), Some(expires_in(300))).await;
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        rpc.set_send_transaction_success(true);
+        rpc.set_get_transaction(crate::test_util::MockGetTransaction::Success);
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let config = MppClientConfig {
+            payment_mode: MppPaymentMode::Push,
+            ..MppClientConfig::default()
+        };
+        let client = MppClient::new_with_config(&rpc_client, Duration::from_secs(5), config)
+            .expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let response = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await
+            .expect("push payment flow");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let credential = resource.captured_credential();
+        match credential.payload {
+            Payload::Hash { hash } => assert_eq!(hash, "aa".repeat(32)),
+            Payload::Transaction { .. } => panic!("push flow must present a hash payload"),
+        }
+        assert_eq!(
+            rpc.methods(),
+            vec![
+                "getLatestLedger",
+                "getLedgerEntries",
+                "simulateTransaction",
+                "sendTransaction",
+                "getTransaction"
+            ]
         );
     }
 

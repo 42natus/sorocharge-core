@@ -21,6 +21,10 @@ import {
   nativeToScVal,
   authorizeEntry,
   buildWithDelegatesEntry,
+  Operation,
+  TransactionBuilder,
+  SorobanDataBuilder,
+  Account,
 } from "@stellar/stellar-sdk";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -303,4 +307,121 @@ writeFixture(
   signedAddressV2Entry,
   { network_passphrase: networkPassphrase },
   "signed_entry_xdr_base64",
+);
+
+const placeholderSource =
+  "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+const mppSignedLegacy = await authorizeEntry(
+  buildLegacyEntry(amount),
+  payerKeypair,
+  validUntilLedger,
+  networkPassphrase,
+);
+
+const sponsoredMppTx = new TransactionBuilder(
+  new Account(placeholderSource, "0"),
+  {
+    fee: "0",
+    networkPassphrase,
+  },
+)
+  .addOperation(
+    Operation.invokeContractFunction({
+      contract: assetContract,
+      function: "transfer",
+      args: [
+        nativeToScVal(payer, { type: "address" }),
+        nativeToScVal(recipient, { type: "address" }),
+        nativeToScVal(amount, { type: "i128" }),
+      ],
+      auth: [mppSignedLegacy],
+    }),
+  )
+  .setTimeout(0)
+  .build();
+
+const sponsoredEnvelope = sponsoredMppTx.toEnvelope();
+writeFixture(
+  "mpp_sponsored_envelope",
+  sponsoredEnvelope,
+  {
+    description:
+      "mpp_sponsored_envelope: a sponsored pull-mode MPP transaction with a zero placeholder source and one signed legacy authorization",
+    network_passphrase: networkPassphrase,
+  },
+  "sponsored_envelope_xdr_base64",
+);
+
+const mppSorobanData = new SorobanDataBuilder()
+  .setResourceFee(100)
+  .setResources(100000, 4, 4)
+  .setReadOnly([])
+  .setReadWrite([])
+  .build();
+const unsponsoredMppTx = new TransactionBuilder(new Account(payer, "41"), {
+  fee: "0",
+  networkPassphrase,
+})
+  .setTimebounds(0, 1767225600)
+  .setSorobanData(mppSorobanData)
+  .addOperation(
+    Operation.invokeContractFunction({
+      contract: assetContract,
+      function: "transfer",
+      args: [
+        nativeToScVal(payer, { type: "address" }),
+        nativeToScVal(recipient, { type: "address" }),
+        nativeToScVal(amount, { type: "i128" }),
+      ],
+      auth: [mppSignedLegacy],
+    }),
+  )
+  .build();
+
+writeFixture(
+  "mpp_unsponsored_transaction",
+  unsponsoredMppTx,
+  {
+    description:
+      "mpp_unsponsored_transaction: a pull-mode MPP transaction with timeBounds and fixed Soroban transaction data",
+    network_passphrase: networkPassphrase,
+  },
+  "transaction_xdr_base64",
+);
+
+const settlementKeypair = Keypair.fromRawEd25519Seed(fixedSeed(0x77));
+const settlementTx = new TransactionBuilder(
+  new Account(settlementKeypair.publicKey(), "122"),
+  {
+    fee: "0",
+    networkPassphrase,
+  },
+)
+  .setSorobanData(mppSorobanData)
+  .addOperation(
+    Operation.invokeContractFunction({
+      contract: assetContract,
+      function: "transfer",
+      args: [
+        nativeToScVal(payer, { type: "address" }),
+        nativeToScVal(recipient, { type: "address" }),
+        nativeToScVal(amount, { type: "i128" }),
+      ],
+      auth: [mppSignedLegacy],
+    }),
+  )
+  .setTimeout(0)
+  .setSorobanData(mppSorobanData)
+  .build();
+settlementTx.sign(settlementKeypair);
+
+writeFixture(
+  "mpp_signed_settlement_envelope",
+  settlementTx.toEnvelope(),
+  {
+    description:
+      "mpp_signed_settlement_envelope: a signed sponsored settlement envelope rebuilt on the server source account",
+    network_passphrase: networkPassphrase,
+  },
+  "signed_envelope_xdr_base64",
 );

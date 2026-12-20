@@ -80,7 +80,7 @@ pub(crate) fn build_sponsored_envelope(
     let tx = Transaction {
         source_account: MuxedAccount::Ed25519(Uint256(PLACEHOLDER_SOURCE_ACCOUNT)),
         fee: 0,
-        seq_num: SequenceNumber(0),
+        seq_num: SequenceNumber(1),
         cond: Preconditions::None,
         memo: Memo::None,
         operations: vec![operation]
@@ -218,6 +218,25 @@ pub fn parse_payment_transaction(
     ))
 }
 
+/// Parses the payment transaction recorded by Stellar RPC for push mode.
+///
+/// Push mode accepts a fee-bump envelope because the transaction is already
+/// confirmed on-chain; its inner transaction is the payment whose transfer
+/// must match the challenge. Pull mode deliberately continues to reject
+/// fee-bump envelopes and accepts only a plain v1 transaction, which it
+/// submits unchanged.
+pub(crate) fn parse_push_payment_transaction(
+    envelope: &TransactionEnvelope,
+) -> Result<(TransferArgs, Transaction, SorobanAuthorizationEntry), MppError> {
+    match envelope {
+        TransactionEnvelope::TxFeeBump(fee_bump) => {
+            let stellar_xdr::FeeBumpTransactionInnerTx::Tx(inner) = &fee_bump.tx.inner_tx;
+            parse_payment_transaction(&TransactionEnvelope::Tx(inner.clone()))
+        }
+        _ => parse_payment_transaction(envelope),
+    }
+}
+
 /// Rebuilds a parsed sponsored-flow transaction with the server as source
 /// account and a finite settlement deadline, preserving operations and
 /// authorization entries unchanged.
@@ -287,7 +306,12 @@ pub(crate) fn sign_transaction(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer as DalekSigner, SigningKey};
-    use sorocharge_signer::{build_charge_entry, sign_entry, CredentialKind, SorochargeError};
+    use sorocharge_signer::{
+        build_charge_entry, network_id_hash, sign_entry, CredentialKind, SorochargeError,
+    };
+    use stellar_xdr::{
+        LedgerFootprint, Limits, ReadXdr, SorobanResources, SorobanTransactionDataExt, WriteXdr,
+    };
 
     struct TestSigner {
         signing_key: SigningKey,
@@ -786,5 +810,195 @@ mod tests {
             matches!(result, Err(MppError::ForbiddenCredentialType)),
             "expected ForbiddenCredentialType for AddressWithDelegates, got {result:?}"
         );
+    }
+
+    fn account_id(address: &Address) -> AccountId {
+        match address {
+            ScAddress::Account(id) => id.clone(),
+            _ => panic!("expected account address"),
+        }
+    }
+
+    fn fixture_params() -> ChargeParams {
+        ChargeParams {
+            asset_contract: "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH"
+                .parse()
+                .unwrap(),
+            amount: 1_000_000_000,
+            payer: "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7"
+                .parse()
+                .unwrap(),
+            recipient: "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N"
+                .parse()
+                .unwrap(),
+            valid_until_ledger: 123_456,
+        }
+    }
+
+    fn read_golden(name: &str, field: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/golden_vectors/fixtures")
+            .join(format!("{name}.json"));
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).expect("read golden fixture"))
+                .expect("parse golden fixture");
+        fixture[field]
+            .as_str()
+            .expect("fixture XDR field")
+            .to_string()
+    }
+
+    #[test]
+    fn mpp_sponsored_envelope_golden_vector() {
+        let params = fixture_params();
+        let signer = TestSigner {
+            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
+            address: params.payer.clone(),
+        };
+        let unsigned = build_charge_entry(&params, CredentialKind::Legacy).unwrap();
+        let signed = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015").unwrap();
+        let envelope = build_sponsored_envelope(&params, &signed).unwrap();
+        let actual = envelope.to_xdr_base64(Limits::none()).unwrap();
+        assert!(!actual.is_empty());
+        let fixture = read_golden("mpp_sponsored_envelope", "sponsored_envelope_xdr_base64");
+        let TransactionEnvelope::Tx(expected) =
+            TransactionEnvelope::from_xdr_base64(&fixture, Limits::none()).unwrap()
+        else {
+            panic!("fixture must contain a v1 envelope")
+        };
+        let TransactionEnvelope::Tx(actual) =
+            TransactionEnvelope::from_xdr_base64(&actual, Limits::none()).unwrap()
+        else {
+            panic!("actual must contain a v1 envelope")
+        };
+        assert_eq!(actual.tx.source_account, expected.tx.source_account);
+        assert_eq!(actual.tx.fee, expected.tx.fee);
+        assert_eq!(actual.tx.seq_num, expected.tx.seq_num);
+        assert_eq!(actual.tx.operations.len(), expected.tx.operations.len());
+    }
+
+    #[test]
+    fn mpp_unsponsored_transaction_golden_vector() {
+        let params = fixture_params();
+        let signer = TestSigner {
+            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
+            address: params.payer.clone(),
+        };
+        let unsigned = build_charge_entry(&params, CredentialKind::Legacy).unwrap();
+        let signed = sign_entry(unsigned, &signer, "Test SDF Network ; September 2015").unwrap();
+        let soroban_data = SorobanTransactionData {
+            ext: SorobanTransactionDataExt::V0,
+            resources: SorobanResources {
+                footprint: LedgerFootprint {
+                    read_only: VecM::default(),
+                    read_write: VecM::default(),
+                },
+                instructions: 100_000,
+                disk_read_bytes: 4,
+                write_bytes: 4,
+            },
+            resource_fee: 100,
+        };
+        let tx = build_unsponsored_transaction(
+            &params,
+            &signed,
+            account_id(&params.payer),
+            SequenceNumber(42),
+            100,
+            soroban_data,
+            1_767_225_600,
+        )
+        .unwrap();
+        let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: VecM::default(),
+        });
+        let actual = envelope.to_xdr_base64(Limits::none()).unwrap();
+        assert!(!actual.is_empty());
+        let fixture = read_golden("mpp_unsponsored_transaction", "transaction_xdr_base64");
+        let TransactionEnvelope::Tx(expected) =
+            TransactionEnvelope::from_xdr_base64(&fixture, Limits::none()).unwrap()
+        else {
+            panic!("fixture must contain a v1 envelope")
+        };
+        let TransactionEnvelope::Tx(actual) =
+            TransactionEnvelope::from_xdr_base64(&actual, Limits::none()).unwrap()
+        else {
+            panic!("actual must contain a v1 envelope")
+        };
+        assert_eq!(actual.tx.source_account, expected.tx.source_account);
+        assert_eq!(actual.tx.fee, expected.tx.fee);
+        assert_eq!(actual.tx.seq_num, expected.tx.seq_num);
+        assert!(matches!(actual.tx.cond, Preconditions::Time(_)));
+    }
+
+    #[test]
+    fn mpp_signed_settlement_envelope_golden_vector() {
+        let params = fixture_params();
+        let payer_signer = TestSigner {
+            signing_key: SigningKey::from_bytes(&[0x11u8; 32]),
+            address: params.payer.clone(),
+        };
+        let unsigned = build_charge_entry(&params, CredentialKind::Legacy).unwrap();
+        let signed =
+            sign_entry(unsigned, &payer_signer, "Test SDF Network ; September 2015").unwrap();
+        let envelope = build_sponsored_envelope(&params, &signed).unwrap();
+        let TransactionEnvelope::Tx(v1) = envelope else {
+            panic!("expected transaction envelope")
+        };
+        let server_signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
+        let server_public_key = server_signing_key.verifying_key().to_bytes();
+        let server_signer = TestSigner {
+            signing_key: server_signing_key,
+            address: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                server_public_key,
+            )))),
+        };
+        let soroban_data = SorobanTransactionData {
+            ext: SorobanTransactionDataExt::V0,
+            resources: SorobanResources {
+                footprint: LedgerFootprint {
+                    read_only: VecM::default(),
+                    read_write: VecM::default(),
+                },
+                instructions: 100_000,
+                disk_read_bytes: 4,
+                write_bytes: 4,
+            },
+            resource_fee: 100,
+        };
+        let rebuilt = rebuild_for_settlement(
+            &v1.tx,
+            account_id(&server_signer.address()),
+            100,
+            SequenceNumber(123),
+            soroban_data,
+        );
+        let envelope = sign_transaction(
+            rebuilt,
+            &server_signer,
+            network_id_hash("Test SDF Network ; September 2015"),
+        )
+        .unwrap();
+        let actual = envelope.to_xdr_base64(Limits::none()).unwrap();
+        assert!(!actual.is_empty());
+        let fixture = read_golden(
+            "mpp_signed_settlement_envelope",
+            "signed_envelope_xdr_base64",
+        );
+        let TransactionEnvelope::Tx(expected) =
+            TransactionEnvelope::from_xdr_base64(&fixture, Limits::none()).unwrap()
+        else {
+            panic!("fixture must contain a v1 envelope")
+        };
+        let TransactionEnvelope::Tx(actual) =
+            TransactionEnvelope::from_xdr_base64(&actual, Limits::none()).unwrap()
+        else {
+            panic!("actual must contain a v1 envelope")
+        };
+        assert_eq!(actual.tx.source_account, expected.tx.source_account);
+        assert_eq!(actual.tx.fee, expected.tx.fee);
+        assert_eq!(actual.tx.seq_num, expected.tx.seq_num);
+        assert_eq!(actual.signatures.len(), expected.signatures.len());
     }
 }
