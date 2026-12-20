@@ -211,6 +211,7 @@ impl<'a> MppClient<'a> {
     ) -> Result<Self, MppError> {
         let http = reqwest::Client::builder()
             .timeout(request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| MppError::HttpRequestFailed {
                 reason: e.to_string(),
@@ -696,9 +697,16 @@ impl<'a> MppClient<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
     use axum::response::IntoResponse;
+    use axum::routing::any;
+    use axum::Router;
     use chrono::Duration as ChronoDuration;
     use sorocharge_signer::SorochargeError;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     use std::time::Duration;
     use stellar_xdr::{AccountId, MuxedAccount, Preconditions, TransactionEnvelope, Uint256};
 
@@ -737,6 +745,115 @@ mod tests {
             panic!("expected a transaction payload");
         };
         TransactionEnvelope::from_xdr_base64(transaction, Limits::none()).expect("decode envelope")
+    }
+
+    async fn serve_test_router(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind an ephemeral localhost port");
+        let address = listener.local_addr().expect("read listener address");
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .await
+                .expect("serve test router");
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redirects_are_not_followed_for_unpaid_or_paid_requests() {
+        let destination_hits = Arc::new(AtomicUsize::new(0));
+        let destination_hits_for_route = destination_hits.clone();
+        let destination = serve_test_router(Router::new().route(
+            "/target",
+            any(move || {
+                let hits = destination_hits_for_route.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        ))
+        .await;
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let client = MppClient::new(&rpc_client, Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let unpaid_destination = HeaderValue::from_str(&format!("{destination}/target"))
+            .expect("destination URL is a valid header");
+        let unpaid_router = Router::new().route(
+            "/resource",
+            any(move || {
+                let location = unpaid_destination.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, location)],
+                    )
+                }
+            }),
+        );
+        let unpaid_url = format!("{}/resource", serve_test_router(unpaid_router).await);
+        let unpaid_result = client.get_with_payment(&unpaid_url, &signer, NETWORK).await;
+        assert!(
+            matches!(
+                unpaid_result,
+                Err(MppError::UnexpectedStatus { status: 307 })
+            ),
+            "unpaid cross-origin redirect must not be followed: {unpaid_result:?}"
+        );
+        assert_eq!(destination_hits.load(Ordering::SeqCst), 0);
+
+        for header_name in ["Authorization", "Payment-Authorization"] {
+            let request_b64 =
+                crate::header::encode_base64url_jcs(&charge_request(true)).expect("encode request");
+            let challenge = HeaderValue::from_str(&format!(
+                "Payment id=\"test\", realm=\"test.example\", method=\"stellar\", \
+                 intent=\"charge\", request=\"{request_b64}\", expires=\"{}\", header=\"{header_name}\"",
+                expires_in(300)
+            ))
+            .expect("challenge is a valid header");
+            let target = HeaderValue::from_str(&format!("{destination}/target"))
+                .expect("destination URL is a valid header");
+            let router = Router::new().route(
+                "/resource",
+                any(move |headers: axum::http::HeaderMap| {
+                    let challenge = challenge.clone();
+                    let target = target.clone();
+                    async move {
+                        if headers.contains_key(axum::http::header::AUTHORIZATION)
+                            || headers.contains_key("payment-authorization")
+                        {
+                            (
+                                axum::http::StatusCode::TEMPORARY_REDIRECT,
+                                [(axum::http::header::LOCATION, target)],
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::PAYMENT_REQUIRED,
+                                [(axum::http::header::WWW_AUTHENTICATE, challenge)],
+                            )
+                        }
+                    }
+                }),
+            );
+            let url = format!("{}/resource", serve_test_router(router).await);
+            let result = client.get_with_payment(&url, &signer, NETWORK).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(MppError::UnexpectedStatusAfterPayment { status: 307, .. })
+                ),
+                "paid cross-origin redirect must not be followed for {header_name}: {result:?}"
+            );
+            assert_eq!(
+                destination_hits.load(Ordering::SeqCst),
+                0,
+                "the payment credential must not reach the redirected origin for {header_name}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
