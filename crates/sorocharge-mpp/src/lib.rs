@@ -24,6 +24,8 @@ mod test_util;
 pub use client::{MppClient, MppResponse};
 pub use error::{MppError, MppErrorResponse, MppResponseSnapshot, ProblemDetails};
 pub use header::encode_receipt_header;
+pub use client::{MppClient, MppPaymentMode, MppResponse};
+pub use error::{MppError, MppResponseSnapshot};
 pub use server::{MppServer, MppServerConfig};
 pub use types::{
     Challenge, ChargeRequest, Credential, MethodDetails, Payload, PendingSettlement, Receipt,

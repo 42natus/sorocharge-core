@@ -38,6 +38,18 @@ pub struct MppClientConfig {
     /// Maximum amount (in base units) that the payer will authorize.
     /// Transactions exceeding this amount are rejected.
     pub max_amount: i128,
+    /// Which credential payload mode the payer should use for fee-payer=false
+    /// challenges. Pull remains the default for backward compatibility.
+    pub payment_mode: MppPaymentMode,
+}
+
+/// The MPP credential payload mode selected by a payer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MppPaymentMode {
+    /// The payer signs and returns a transaction for the server to submit.
+    Pull,
+    /// The payer submits the transaction and returns its transaction hash.
+    Push,
 }
 
 impl Default for MppClientConfig {
@@ -47,6 +59,7 @@ impl Default for MppClientConfig {
             max_transaction_fee_stroops: 50_000,
             inclusion_buffer_stroops: 100,
             max_amount: i128::MAX,
+            payment_mode: MppPaymentMode::Pull,
         }
     }
 }
@@ -75,11 +88,12 @@ pub(crate) fn find_payment_challenge(
             Ok(s) => s,
             Err(_) => continue,
         };
-        // RFC 9110: compare case-insensitively; only process Payment schemes
         if !header_str.to_lowercase().starts_with("payment") {
             continue;
         }
         return crate::header::parse_payment_auth_params(header_str);
+        let params = crate::header::parse_payment_auth_params(header_str)?;
+        return Ok(params);
     }
     Err(MppError::MissingChallenge)
 }
@@ -414,6 +428,7 @@ impl<'a> MppClient<'a> {
             .headers()
             .get_all(reqwest::header::WWW_AUTHENTICATE)
             .into_iter()
+            .iter()
             .cloned()
             .collect();
         let params = find_payment_challenge(&www_authenticate)?;
@@ -500,19 +515,32 @@ impl<'a> MppClient<'a> {
             // against valid_until_ledger will catch any genuine overflow.
             current_ledger.saturating_add(u32::try_from(ledger_timeout).unwrap_or(u32::MAX));
 
-        let asset_contract =
+        let asset_contract: sorocharge_signer::Address =
             charge_request
                 .currency
                 .parse()
                 .map_err(|_| MppError::InvalidChargeRequest {
                     reason: format!("invalid currency address: {}", charge_request.currency),
                 })?;
+        if !matches!(asset_contract, ScAddress::Contract(_)) {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!(
+                    "currency must be a contract address: {}",
+                    charge_request.currency
+                ),
+            });
+        }
         let amount = charge_request
             .amount
             .parse()
             .map_err(|_| MppError::InvalidChargeRequest {
                 reason: format!("invalid amount: {}", charge_request.amount),
             })?;
+        if amount <= 0 {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!("amount must be positive: {}", charge_request.amount),
+            });
+        }
         let recipient =
             charge_request
                 .recipient
@@ -520,6 +548,14 @@ impl<'a> MppClient<'a> {
                 .map_err(|_| MppError::InvalidChargeRequest {
                     reason: format!("invalid recipient address: {}", charge_request.recipient),
                 })?;
+        if !matches!(recipient, ScAddress::Account(_) | ScAddress::Contract(_)) {
+            return Err(MppError::InvalidChargeRequest {
+                reason: format!(
+                    "recipient must be a Stellar account or contract address: {}",
+                    charge_request.recipient
+                ),
+            });
+        }
         let params_ = ChargeParams {
             asset_contract,
             amount,
@@ -631,12 +667,33 @@ impl<'a> MppClient<'a> {
             )?;
             let network_id = network_id_hash(network_passphrase);
             let signed_envelope = sign_transaction(final_tx, signer, network_id)?;
-            let transaction = signed_envelope.to_xdr_base64(Limits::none()).map_err(|e| {
-                MppError::XdrEncodingFailed {
-                    reason: e.to_string(),
+            if self.config.payment_mode == crate::MppPaymentMode::Push {
+                let response = call_with_timeout(
+                    self.rpc_timeout,
+                    "sendTransaction",
+                    self.rpc.send_transaction_polling(&signed_envelope),
+                    |error| MppError::SettlementFailed {
+                        reason: error.to_string(),
+                    },
+                )
+                .await?;
+                if response.status != "SUCCESS" {
+                    return Err(MppError::SettlementFailed {
+                        reason: response.status,
+                    });
                 }
-            })?;
-            Payload::Transaction { transaction }
+                let hash = response.tx_hash.ok_or_else(|| MppError::SettlementFailed {
+                    reason: "successful push submission returned no transaction hash".to_string(),
+                })?;
+                Payload::Hash { hash }
+            } else {
+                let transaction = signed_envelope.to_xdr_base64(Limits::none()).map_err(|e| {
+                    MppError::XdrEncodingFailed {
+                        reason: e.to_string(),
+                    }
+                })?;
+                Payload::Transaction { transaction }
+            }
         };
 
         let ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(_))) = params_.payer
@@ -989,6 +1046,44 @@ mod tests {
         assert_eq!(
             rpc.methods(),
             vec!["getLatestLedger", "getLedgerEntries", "simulateTransaction"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn push_mode_submits_and_presents_the_transaction_hash() {
+        let resource = MockResource::spawn(charge_request(false), Some(expires_in(300))).await;
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        rpc.set_send_transaction_success(true);
+        rpc.set_get_transaction(crate::test_util::MockGetTransaction::Success);
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let config = MppClientConfig {
+            payment_mode: MppPaymentMode::Push,
+            ..MppClientConfig::default()
+        };
+        let client = MppClient::new_with_config(&rpc_client, Duration::from_secs(5), config)
+            .expect("client");
+        let signer = TestSigner::from_seed([0x44; 32]);
+
+        let response = client
+            .get_with_payment(&resource.url, &signer, NETWORK)
+            .await
+            .expect("push payment flow");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let credential = resource.captured_credential();
+        match credential.payload {
+            Payload::Hash { hash } => assert_eq!(hash, "aa".repeat(32)),
+            Payload::Transaction { .. } => panic!("push flow must present a hash payload"),
+        }
+        assert_eq!(
+            rpc.methods(),
+            vec![
+                "getLatestLedger",
+                "getLedgerEntries",
+                "simulateTransaction",
+                "sendTransaction",
+                "getTransaction"
+            ]
         );
     }
 

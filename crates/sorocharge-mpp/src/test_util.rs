@@ -115,6 +115,8 @@ pub(crate) enum MockGetTransaction {
     Confirmed,
     /// A successful response containing a confirmed transaction envelope.
     Success(Box<TransactionEnvelope>),
+    /// A successful confirmed transaction.
+    Success,
 }
 
 pub(crate) struct MockRpcState {
@@ -125,6 +127,7 @@ pub(crate) struct MockRpcState {
     methods: Mutex<Vec<String>>,
     simulation_events: Mutex<Option<Vec<String>>>,
     get_transaction: Mutex<Option<MockGetTransaction>>,
+    send_transaction_success: Mutex<bool>,
     method_delay: Mutex<Option<(String, Duration)>>,
 }
 
@@ -140,6 +143,7 @@ impl MockRpc {
             methods: Mutex::new(Vec::new()),
             simulation_events: Mutex::new(None),
             get_transaction: Mutex::new(None),
+            send_transaction_success: Mutex::new(false),
             method_delay: Mutex::new(None),
         });
         let router = Router::new()
@@ -168,6 +172,15 @@ impl MockRpc {
             .get_transaction
             .lock()
             .expect("get transaction lock") = Some(outcome);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_send_transaction_success(&self, success: bool) {
+        *self
+            .state
+            .send_transaction_success
+            .lock()
+            .expect("send transaction lock") = success;
     }
 
     /// Delays the named RPC method, allowing callers' deadlines to be tested.
@@ -266,6 +279,11 @@ async fn handle_rpc(
                         .expect("encode a transaction envelope"),
                     "latestLedger": state.latest_ledger,
                     "latestLedgerCloseTime": state.latest_ledger_close_time,
+                Some(MockGetTransaction::Success) => json!({
+                    "status": "SUCCESS",
+                    "latestLedger": state.latest_ledger,
+                    "latestLedgerCloseTime": state.latest_ledger_close_time,
+                    "txHash": "aa".repeat(32),
                 }),
                 None => json!({
                     "error": {
@@ -281,6 +299,27 @@ async fn handle_rpc(
             "latestLedger": state.latest_ledger,
             "latestLedgerCloseTime": 0,
         }),
+        "sendTransaction" => {
+            let success = *state
+                .send_transaction_success
+                .lock()
+                .expect("send transaction lock");
+            if success {
+                json!({
+                    "hash": "aa".repeat(32),
+                    "status": "SUCCESS",
+                    "latestLedger": state.latest_ledger,
+                    "latestLedgerCloseTime": 0,
+                })
+            } else {
+                json!({
+                    "hash": "aa".repeat(32),
+                    "status": "ERROR",
+                    "latestLedger": state.latest_ledger,
+                    "latestLedgerCloseTime": 0,
+                })
+            }
+        }
         "simulateTransaction" => {
             let transaction_data = SorobanTransactionData::default()
                 .to_xdr_base64(Limits::none())
@@ -396,6 +435,7 @@ async fn handle_resource(
             state.expires.as_deref(),
         )
         .expect("encode a valid mock challenge");
+        .expect("challenge header should build");
         let mut out = HeaderMap::new();
         out.insert(
             header::WWW_AUTHENTICATE,
