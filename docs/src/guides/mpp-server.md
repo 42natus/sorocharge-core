@@ -84,6 +84,9 @@ let receipt = server
   `SUCCESS` and the transfer shape matches, and refuses outright if the challenge specified
   `feePayer: true` (push mode can never be fee-sponsored).
 
+Every Stellar RPC call is bounded by `MppServerConfig::rpc_timeout`, which defaults to 30
+seconds. Set it explicitly for the latency budget of your service.
+
 ## Errors
 
 See the [API reference](../api/mpp.md#mpperror) for the full list, including
