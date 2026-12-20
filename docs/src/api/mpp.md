@@ -55,13 +55,27 @@ impl<'a> MppServer<'a> {
         expires: chrono::DateTime<chrono::Utc>,
     ) -> Result<String, MppError>;
 
+    pub fn error_response(
+        &self,
+        error: &MppError,
+        new_challenge_id: &str,
+        realm: &str,
+        request: &ChargeRequest,
+        expires: chrono::DateTime<chrono::Utc>,
+    ) -> Result<MppErrorResponse, MppError>;
+
     pub async fn settle_credential(
         &self,
         credential: &Credential,
         expected: &ChargeRequest,
         current_time: chrono::DateTime<chrono::Utc>,
         already_consumed: bool,
-    ) -> Result<Receipt, MppError>;
+    ) -> Result<SettlementOutcome, MppError>;
+
+    pub async fn check_pending_settlement(
+        &self,
+        pending: &PendingSettlement,
+    ) -> Result<SettlementStatus, MppError>;
 }
 ```
 
@@ -70,12 +84,52 @@ pub struct MppServerConfig {
     pub max_transaction_fee_stroops: i64,  // default 50_000 — not spec-mandated, this
                                             // crate's own conservative choice
     pub inclusion_buffer_stroops: i64,     // default 100
-    pub rpc_timeout: std::time::Duration,  // per-call deadline, default 30 seconds
+    pub rpc_timeout: std::time::Duration,  // per-call deadline and initial confirmation wait
+}
+
+pub enum SettlementOutcome {
+    Settled(Receipt),
+    Pending(PendingSettlement),
+}
+
+pub struct PendingSettlement {
+    pub transaction_hash: String,
+    pub external_id: Option<String>,
+}
+
+pub enum SettlementStatus {
+    Pending,
+    Settled(Receipt),
+    Failed { transaction_hash: String, reason: String },
+}
+
+pub struct MppErrorResponse {
+    pub status: u16,
+    pub www_authenticate: Option<String>,
+    pub problem: ProblemDetails, // RFC 9457, application/problem+json
 }
 ```
 
 See [Running an MPP server](../guides/mpp-server.md) for what `settle_credential`
 deliberately doesn't own (challenge storage, replay protection) and why.
+
+`Pending` means submission returned a transaction hash but did not reach a terminal
+status within `rpc_timeout`. Persist the hash and call `check_pending_settlement`; do
+not submit the payment again. A timeout or RPC error before `sendTransaction` returns a hash is
+reported as `MppError::SettlementUnknown` because the transaction may have landed,
+but cannot yet be polled by hash.
+
+`error_response` maps each `MppError` to the Payment Authentication scheme's RFC 9457
+problem type. For response types requiring a retry, it builds a new challenge; the
+caller must provide a unique ID and persist the challenge with the request. Client-side
+errors and otherwise unclassified errors fall back to `internal-payment-error` (500).
+
+`encode_receipt_header(&receipt)` returns the `Payment-Receipt` value using JCS followed
+by unpadded base64url. Set it as the header on a successful response.
+
+Pull mode accepts only a plain v1 transaction envelope and rejects fee-bump envelopes.
+Push mode accepts a confirmed fee-bump envelope and verifies its inner payment
+transaction; fee sponsorship remains forbidden for push mode.
 
 ## Wire types
 

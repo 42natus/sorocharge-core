@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use sorocharge_signer::{
     build_charge_entry, network_id_hash, sign_entry, ChargeParams, CredentialKind, Signer,
 };
+use std::collections::BTreeMap;
 use stellar_xdr::{
     AccountId, Limits, PublicKey, ReadXdr, ScAddress, SorobanTransactionData, WriteXdr,
 };
@@ -63,9 +64,9 @@ fn parse_expires(expires: Option<&str>) -> Result<DateTime<Utc>, MppError> {
     }
 }
 
-/// Finds a `Payment` challenge with `method="stellar"` and `intent="charge"`
-/// among zero or more `WWW-Authenticate` headers. Returns the first matching
-/// challenge's parsed params, or an appropriate error.
+/// Finds a `Payment` challenge among zero or more `WWW-Authenticate` headers.
+/// Returns the first payment challenge's parsed params so the caller can
+/// report unsupported methods and intents distinctly from a missing challenge.
 pub(crate) fn find_payment_challenge(
     www_authenticate_headers: &[reqwest::header::HeaderValue],
 ) -> Result<BTreeMap<String, String>, MppError> {
@@ -78,13 +79,7 @@ pub(crate) fn find_payment_challenge(
         if !header_str.to_lowercase().starts_with("payment") {
             continue;
         }
-        let params = crate::header::parse_payment_auth_params(header_str)?;
-        // Check for the required method and intent
-        if params.get("method") == Some(&"stellar".to_string())
-            && params.get("intent") == Some(&"charge".to_string())
-        {
-            return Ok(params);
-        }
+        return crate::header::parse_payment_auth_params(header_str);
     }
     Err(MppError::MissingChallenge)
 }
@@ -219,10 +214,10 @@ impl<'a> MppClient<'a> {
             .map_err(|e| MppError::HttpRequestFailed {
                 reason: e.to_string(),
             })?;
-        Ok(Self { http, rpc, config })
         Ok(Self {
             http,
             rpc,
+            config,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
         })
     }
@@ -418,8 +413,10 @@ impl<'a> MppClient<'a> {
         let www_authenticate: Vec<_> = first
             .headers()
             .get_all(reqwest::header::WWW_AUTHENTICATE)
+            .into_iter()
+            .cloned()
             .collect();
-        let params = crate::header::find_payment_challenge(&www_authenticate)?;
+        let params = find_payment_challenge(&www_authenticate)?;
 
         let id = params
             .get("id")

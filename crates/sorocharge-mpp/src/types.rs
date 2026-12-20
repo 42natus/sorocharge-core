@@ -380,6 +380,44 @@ pub struct Credential {
     pub source: Option<String>,
 }
 
+/// Result of settling an MPP payment.
+///
+/// A pending result means Stellar accepted a pull-mode submission but did
+/// not confirm it within the configured wait window. The transaction hash
+/// is retained so callers can check it later without submitting again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettlementOutcome {
+    /// The transaction reached `SUCCESS` and a receipt is ready to return.
+    Settled(Receipt),
+    /// The transaction was submitted but is not yet confirmed.
+    Pending(PendingSettlement),
+}
+
+/// A submitted transaction whose final ledger status is not yet known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSettlement {
+    /// Transaction hash returned by Stellar RPC on submission.
+    pub transaction_hash: String,
+    /// Merchant reference to include if the transaction later succeeds.
+    pub external_id: Option<String>,
+}
+
+/// Status returned when checking a previously pending settlement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettlementStatus {
+    /// RPC has not reported a terminal status yet.
+    Pending,
+    /// The transaction reached `SUCCESS`.
+    Settled(Receipt),
+    /// The transaction reached `FAILED`.
+    Failed {
+        /// Transaction hash checked.
+        transaction_hash: String,
+        /// Final status reported by Stellar.
+        reason: String,
+    },
+}
+
 /// The `Payment-Receipt` header payload on a successful settlement.
 ///
 /// # Examples

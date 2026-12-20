@@ -22,11 +22,12 @@ mod types;
 mod test_util;
 
 pub use client::{MppClient, MppResponse};
-pub use error::{MppError, MppResponseSnapshot};
+pub use error::{MppError, MppErrorResponse, MppResponseSnapshot, ProblemDetails};
+pub use header::encode_receipt_header;
 pub use server::{MppServer, MppServerConfig};
 pub use types::{
-    Challenge, ChargeRequest, Credential, MethodDetails, Payload, Receipt, MAX_DESCRIPTION_LEN,
-    MAX_REALM_LEN, MAX_TRANSACTION_LEN,
+    Challenge, ChargeRequest, Credential, MethodDetails, Payload, PendingSettlement, Receipt,
+    SettlementOutcome, SettlementStatus, MAX_DESCRIPTION_LEN, MAX_REALM_LEN, MAX_TRANSACTION_LEN,
 };
 
 /// Internal wire-format entry points exposed on a public path solely so this

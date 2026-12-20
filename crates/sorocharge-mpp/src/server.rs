@@ -15,7 +15,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
     Signer,
@@ -25,14 +24,17 @@ use stellar_xdr::{
     TransactionEnvelope,
 };
 
-use crate::error::MppError;
+use crate::error::{MppError, MppErrorResponse};
 use crate::header::{build_www_authenticate_header, encode_base64url_jcs};
 use crate::network::caip2_for_passphrase;
 use crate::rpc::call_with_timeout;
-use crate::tx::{parse_payment_transaction, rebuild_for_settlement, sign_transaction};
+use crate::tx::{
+    parse_payment_transaction, parse_push_payment_transaction, rebuild_for_settlement,
+    sign_transaction,
+};
 use crate::types::{
-    transaction_xdr_limits, ChargeRequest, Credential, Payload, Receipt, MAX_TRANSACTION_LEN,
-    MAX_TRANSACTION_XDR_BYTES,
+    transaction_xdr_limits, ChargeRequest, Credential, Payload, PendingSettlement, Receipt,
+    SettlementOutcome, SettlementStatus, MAX_TRANSACTION_LEN, MAX_TRANSACTION_XDR_BYTES,
 };
 
 const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
@@ -67,6 +69,7 @@ const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
 ///     max_transaction_fee_stroops: 25_000,
 ///     inclusion_buffer_stroops: 50,
 ///     rpc_timeout: std::time::Duration::from_secs(10),
+///     ..MppServerConfig::default()
 /// };
 /// assert_eq!(config.max_transaction_fee_stroops, 25_000);
 /// ```
@@ -85,23 +88,24 @@ const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
 ///
 /// ```
 /// use sorocharge_mpp::MppServerConfig;
-/// use std::bytes::Bytes;
 ///
 /// let config = MppServerConfig {
 ///     max_transaction_fee_stroops: 50_000,
 ///     inclusion_buffer_stroops: 100,
+///     rpc_timeout: std::time::Duration::from_secs(30),
 ///     hmac_key: Some(b"server-hmac-secret".to_vec()),
 /// };
 /// assert_eq!(
 ///     config.hmac_key.as_deref(),
-///     Some("server-hmac-secret")
+///     Some(&b"server-hmac-secret"[..])
 /// );
 /// ```
 #[derive(Debug, Clone)]
 pub struct MppServerConfig {
     pub max_transaction_fee_stroops: i64,
     pub inclusion_buffer_stroops: i64,
-    /// Per-call deadline for every Stellar RPC request. Defaults to 30 seconds.
+    /// Per-call deadline for Stellar RPC and maximum initial settlement wait.
+    /// Defaults to 30 seconds.
     pub rpc_timeout: std::time::Duration,
     /// Optional HMAC-SHA256 key for binding challenge IDs to challenge
     /// parameters. When set, `build_challenge_header` derives the `id` from
@@ -111,6 +115,258 @@ pub struct MppServerConfig {
     /// keys. When `None`, the caller-supplied `id` is used as-is (backward
     /// compatible).
     pub hmac_key: Option<Vec<u8>>,
+}
+
+#[cfg(test)]
+mod issue_regression_tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+    use sorocharge_signer::{build_charge_entry, sign_entry, CredentialKind};
+    use stellar_xdr::{
+        FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionInnerTx, MuxedAccount,
+        TransactionEnvelope, Uint256, VecM,
+    };
+
+    use crate::header::encode_base64url_jcs;
+    use crate::test_util::{MockGetTransaction, MockRpc, TestSigner};
+    use crate::tx::build_sponsored_envelope;
+    use crate::types::{
+        Challenge, MethodDetails, PendingSettlement, SettlementOutcome, SettlementStatus,
+    };
+
+    const NETWORK_PASSPHRASE: &str = "Test SDF Network ; September 2015";
+    const CURRENT_LEDGER: u32 = 1_000;
+    const ACCOUNT_SEQ_NUM: i64 = 5;
+    const ASSET_CONTRACT: &str = "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH";
+    const RECIPIENT: &str = "GCQJVJPUPJTVTABP7FK7RXBNFIKKLSM5EO7JP6DECJ77SOBUKWSPB64N";
+    const AMOUNT: i128 = 42_000_000;
+
+    fn charge_request(fee_payer: bool) -> ChargeRequest {
+        ChargeRequest {
+            amount: AMOUNT.to_string(),
+            currency: ASSET_CONTRACT.to_string(),
+            recipient: RECIPIENT.to_string(),
+            description: None,
+            external_id: None,
+            method_details: MethodDetails {
+                network: "stellar:testnet".to_string(),
+                fee_payer,
+            },
+        }
+    }
+
+    fn charge_params(payer: &Address, valid_until_ledger: u32) -> ChargeParams {
+        ChargeParams {
+            asset_contract: ASSET_CONTRACT.parse().expect("asset contract"),
+            amount: AMOUNT,
+            payer: payer.clone(),
+            recipient: RECIPIENT.parse().expect("recipient"),
+            valid_until_ledger,
+        }
+    }
+
+    fn signed_entry(params: &ChargeParams, signer: &TestSigner) -> SignedEntry {
+        let unsigned = build_charge_entry(params, CredentialKind::Legacy).expect("build entry");
+        sign_entry(unsigned, signer, NETWORK_PASSPHRASE).expect("sign entry")
+    }
+
+    fn credential_for(expected: &ChargeRequest, payload: Payload) -> Credential {
+        Credential {
+            challenge: Challenge {
+                id: "test-challenge".to_string(),
+                realm: "test.example".to_string(),
+                method: "stellar".to_string(),
+                intent: "charge".to_string(),
+                request: encode_base64url_jcs(expected).expect("encode charge request"),
+                description: None,
+                opaque: None,
+                digest: None,
+                expires: None,
+                header: None,
+            },
+            payload,
+            source: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn push_mode_verifies_a_fee_bumped_transfer_envelope() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address(), CURRENT_LEDGER + 60);
+        let entry = signed_entry(&params, &payer);
+        let inner = build_sponsored_envelope(&params, &entry).expect("inner transaction");
+        let TransactionEnvelope::Tx(inner) = inner else {
+            panic!("builder must produce a v1 envelope");
+        };
+        let fee_bump = TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
+            tx: FeeBumpTransaction {
+                fee_source: MuxedAccount::Ed25519(Uint256([0x44; 32])),
+                fee: 200,
+                inner_tx: FeeBumpTransactionInnerTx::Tx(inner),
+                ext: stellar_xdr::FeeBumpTransactionExt::V0,
+            },
+            signatures: VecM::default(),
+        });
+        assert!(matches!(
+            parse_payment_transaction(&fee_bump),
+            Err(MppError::UnexpectedTransactionShape { .. })
+        ));
+        rpc.set_get_transaction(MockGetTransaction::Success(Box::new(fee_bump)));
+
+        let expected = charge_request(false);
+        let hash = "ab".repeat(32);
+        let mut credential = credential_for(&expected, Payload::Hash { hash: hash.clone() });
+        credential.challenge.expires = Some((Utc::now() + ChronoDuration::minutes(1)).to_rfc3339());
+        credential.source = Some(format!("did:pkh:stellar:testnet:{}", payer.address()));
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        let result = server
+            .settle_credential(&credential, &expected, Utc::now(), false)
+            .await;
+
+        assert!(
+        matches!(result, Ok(SettlementOutcome::Settled(ref receipt)) if receipt.reference == hash),
+        "expected the inner transfer from a confirmed fee-bump envelope to verify, got {result:?}"
+    );
+    }
+
+    #[tokio::test]
+    async fn pending_settlement_status_reports_confirmed_failed_and_pending() {
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let pending = PendingSettlement {
+            transaction_hash: "aa".repeat(32),
+            external_id: Some("order-42".to_string()),
+        };
+
+        let confirmed_rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        confirmed_rpc.set_get_transaction(MockGetTransaction::Confirmed);
+        let confirmed_client =
+            stellar_rpc_client::Client::new(&confirmed_rpc.url).expect("rpc client");
+        let confirmed_server = MppServer::new(
+            &confirmed_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        assert!(matches!(
+            confirmed_server
+                .check_pending_settlement(&pending)
+                .await
+                .expect("check confirmed transaction"),
+            SettlementStatus::Settled(ref receipt)
+                if receipt.reference == pending.transaction_hash
+                    && receipt.external_id == pending.external_id
+        ));
+
+        let failed_rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        failed_rpc.set_get_transaction(MockGetTransaction::Failed);
+        let failed_client = stellar_rpc_client::Client::new(&failed_rpc.url).expect("rpc client");
+        let failed_server = MppServer::new(
+            &failed_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        assert!(matches!(
+            failed_server
+                .check_pending_settlement(&pending)
+                .await
+                .expect("check failed transaction"),
+            SettlementStatus::Failed { ref transaction_hash, .. }
+                if transaction_hash == &pending.transaction_hash
+        ));
+
+        let pending_rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        pending_rpc.set_get_transaction(MockGetTransaction::Pending);
+        let pending_client = stellar_rpc_client::Client::new(&pending_rpc.url).expect("rpc client");
+        let config = MppServerConfig {
+            rpc_timeout: std::time::Duration::from_millis(5),
+            ..MppServerConfig::default()
+        };
+        let pending_server = MppServer::new(
+            &pending_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            config,
+        );
+        assert_eq!(
+            pending_server
+                .check_pending_settlement(&pending)
+                .await
+                .expect("check pending transaction"),
+            SettlementStatus::Pending
+        );
+        assert!(matches!(
+            pending_server
+                .wait_for_settlement(pending.clone())
+                .await
+                .expect("wait for confirmation"),
+            SettlementOutcome::Pending(result)
+                if result.transaction_hash == pending.transaction_hash
+        ));
+    }
+
+    #[test]
+    fn error_response_adds_a_fresh_challenge_only_when_required() {
+        let rpc = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org")
+            .expect("rpc client");
+        let signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc,
+            &signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+        let request = charge_request(false);
+        let expiry = Utc::now() + ChronoDuration::minutes(5);
+
+        let verification = server
+            .error_response(
+                &MppError::VerificationFailed {
+                    reason: "bad signature".to_string(),
+                },
+                "fresh-challenge",
+                "api.example.com",
+                &request,
+                expiry,
+            )
+            .expect("verification response");
+        assert_eq!(verification.status, 402);
+        assert!(verification
+            .www_authenticate
+            .as_deref()
+            .is_some_and(|header| header.contains("id=\"fresh-challenge\"")));
+        assert_eq!(
+            verification.problem.type_uri,
+            "https://paymentauth.org/problems/verification-failed"
+        );
+
+        let internal = server
+            .error_response(
+                &MppError::RpcTimeout {
+                    method: "getTransaction".to_string(),
+                },
+                "unused-challenge",
+                "api.example.com",
+                &request,
+                expiry,
+            )
+            .expect("internal error response");
+        assert_eq!(internal.status, 500);
+        assert_eq!(internal.www_authenticate, None);
+        assert_eq!(
+            serde_json::to_value(internal.problem).expect("serialize problem")["status"],
+            500
+        );
+    }
 }
 
 impl Default for MppServerConfig {
@@ -142,7 +398,7 @@ pub struct MppServer<'a> {
     /// `build_challenge_header`. Used for replay protection in
     /// `settle_push_mode` to verify the transaction's ledger close time
     /// is after the challenge was issued.
-    challenge_issued_at: Option<DateTime<Utc>>,
+    challenge_issued_at: std::sync::Mutex<Option<DateTime<Utc>>>,
 }
 
 impl<'a> MppServer<'a> {
@@ -197,7 +453,7 @@ impl<'a> MppServer<'a> {
             signer,
             network_passphrase,
             config,
-            challenge_issued_at: None,
+            challenge_issued_at: std::sync::Mutex::new(None),
         }
     }
 
@@ -287,25 +543,62 @@ impl<'a> MppServer<'a> {
     ) -> Result<String, MppError> {
         let request_b64 = encode_base64url_jcs(request)?;
         let challenge_id = if let Some(hmac_key) = &self.config.hmac_key {
-            hmac_binding(hmac_key, &request_b64, realm, &request.method_details.network, &request.method.intent)
+            hmac_binding(
+                hmac_key,
+                &request_b64,
+                realm,
+                &request.method_details.network,
+                "charge",
+            )
         } else {
             id.to_string()
         };
         // Record the time the challenge was issued, for replay protection
         // in settle_push_mode (issue #430).
-        self.challenge_issued_at = Some(chrono::Utc::now());
-        Ok(build_www_authenticate_header(
+        *self
+            .challenge_issued_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(chrono::Utc::now());
+        build_www_authenticate_header(
             &challenge_id,
             realm,
             &request_b64,
             Some(&expires.to_rfc3339()),
-        )?)
+        )
+    }
+
+    /// Builds the RFC 9457 error response for a failed payment attempt.
+    ///
+    /// The caller supplies a new, unique challenge ID and records the
+    /// challenge request in its own challenge store. Errors whose spec
+    /// response requires a retry receive a fresh `WWW-Authenticate: Payment`
+    /// challenge; server-side and client-only errors do not.
+    pub fn error_response(
+        &self,
+        error: &MppError,
+        new_challenge_id: &str,
+        realm: &str,
+        request: &ChargeRequest,
+        expires: DateTime<Utc>,
+    ) -> Result<MppErrorResponse, MppError> {
+        let mapping = error.problem_mapping();
+        let www_authenticate = if mapping.fresh_challenge {
+            Some(self.build_challenge_header(new_challenge_id, realm, request, expires)?)
+        } else {
+            None
+        };
+        Ok(MppErrorResponse {
+            status: mapping.status,
+            www_authenticate,
+            problem: error.to_problem_details(),
+        })
     }
 
     /// Verifies and settles a received credential against `expected` — the
     /// `ChargeRequest` the caller's own challenge store recorded for
-    /// `credential.challenge.id`. Returns the `Payment-Receipt` payload on
-    /// success.
+    /// `credential.challenge.id`. Pull-mode submission returns either a
+    /// confirmed receipt or a pending outcome containing the submitted
+    /// transaction hash.
     ///
     /// For push-mode (`type="hash"`) credentials, replay protection (the
     /// spec's "Servers MUST maintain a set of consumed transaction hashes")
@@ -410,14 +703,16 @@ impl<'a> MppServer<'a> {
     /// See [`MppError`] for the specific failure modes. A `settlement
     /// -failed`-shaped outcome (credential valid, on-chain submission
     /// failed) is reported as [`MppError::SettlementFailed`], distinct from
-    /// [`MppError::VerificationFailed`].
+    /// [`MppError::VerificationFailed`]. A submitted transaction that remains
+    /// unconfirmed within `rpc_timeout` returns
+    /// [`SettlementOutcome::Pending`] instead of being reported as failed.
     pub async fn settle_credential(
         &self,
         credential: &Credential,
         expected: &ChargeRequest,
         current_time: DateTime<Utc>,
         already_consumed: bool,
-    ) -> Result<Receipt, MppError> {
+    ) -> Result<SettlementOutcome, MppError> {
         if credential.challenge.method != "stellar" {
             return Err(MppError::UnsupportedMethod {
                 method: credential.challenge.method.clone(),
@@ -444,11 +739,10 @@ impl<'a> MppServer<'a> {
         }
         // Issue #429: verify HMAC-bound challenge ID when server key is configured
         if let Some(hmac_key) = &self.config.hmac_key {
-            let request_b64 = encode_base64url_jcs(expected).map_err(|_| {
-                MppError::InvalidChallenge {
+            let request_b64 =
+                encode_base64url_jcs(expected).map_err(|_| MppError::InvalidChallenge {
                     reason: "failed to re-encode charge request".to_string(),
-                }
-            })?;
+                })?;
             let expected_id = hmac_binding(
                 hmac_key,
                 &request_b64,
@@ -456,7 +750,7 @@ impl<'a> MppServer<'a> {
                 &expected.method_details.network,
                 &credential.challenge.intent,
             );
-            if credential.challenge.id != &expected_id {
+            if credential.challenge.id != expected_id {
                 return Err(MppError::ChallengeHMACMismatch);
             }
         } else {
@@ -475,25 +769,15 @@ impl<'a> MppServer<'a> {
             .challenge
             .expires
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        if let Some(expires_at) = expires_at {
-            if current_time > expires_at {
-                return Err(MppError::ChallengeExpired);
-            }
-        } else {
-            // Issue #428: if expires is missing from the credential, reject.
-            // The challenge expiry constrains what the client can agree to.
-            return Err(MppError::ChallengeExpiresMismatch);
-            .and_then(|s| {
-                DateTime::parse_from_rfc3339(s)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc))
+            .map(|value| {
+                DateTime::parse_from_rfc3339(value)
+                    .map(|expires| expires.with_timezone(&Utc))
+                    .map_err(|error| MppError::MalformedExpires {
+                        reason: error.to_string(),
+                    })
             })
-            .ok_or_else(|| MppError::MalformedExpires {
-                reason: format!("invalid expires value: {:?}", credential.challenge.expires),
-            })?;
-        if current_time > expires_at {
+            .transpose()?;
+        if expires_at.is_some_and(|expires| current_time > expires) {
             return Err(MppError::ChallengeExpired);
         }
 
@@ -518,19 +802,18 @@ impl<'a> MppServer<'a> {
             })?;
 
         match &credential.payload {
-            Payload::Hash { hash } => {
-                self.settle_push_mode(
+            Payload::Hash { hash } => self
+                .settle_push_mode(
                     hash,
                     expected,
                     already_consumed,
-                    &credential,
+                    credential,
                     asset_contract,
                     amount,
                     recipient,
-                    current_time,
                 )
                 .await
-            }
+                .map(SettlementOutcome::Settled),
             Payload::Transaction { transaction } => {
                 self.settle_pull_mode(
                     transaction,
@@ -545,6 +828,7 @@ impl<'a> MppServer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn settle_push_mode(
         &self,
         hash_hex: &str,
@@ -554,7 +838,6 @@ impl<'a> MppServer<'a> {
         asset_contract: Address,
         amount: i128,
         recipient: Address,
-        current_time: DateTime<Utc>,
     ) -> Result<Receipt, MppError> {
         if expected.method_details.fee_payer {
             return Err(MppError::PushModeForbidsFeePayer);
@@ -586,7 +869,7 @@ impl<'a> MppServer<'a> {
             .ok_or_else(|| MppError::VerificationFailed {
                 reason: "transaction response carried no envelope".to_string(),
             })?;
-        let (transfer, _tx, _auth_entry) = match parse_payment_transaction(&envelope) {
+        let (transfer, _tx, _auth_entry) = match parse_push_payment_transaction(&envelope) {
             Ok(v) => v,
             Err(MppError::ForbiddenCredentialType) => {
                 // Push mode has already settled on-chain by the time we see
@@ -610,14 +893,14 @@ impl<'a> MppServer<'a> {
         // Issue #431: check that the credential's source matches the transaction's
         // payer (transfer.from). This prevents front-running attacks where someone
         // presents a valid transaction hash from a different payer.
-        if let Some(ref source) = credential.challenge.source {
+        if let Some(ref source) = credential.source {
             // Source format: did:pkh:stellar:{network}:{address}
             // Extract the address part (last colon-separated component after
             // the stellar network identifier).
             let source_parts: Vec<&str> = source.split(':').collect();
             let source_address = if source_parts.len() >= 5 {
-                // take the last part after did:pkh:stellar:{network}: 
-                &source_parts[source_parts.len() - 1]
+                // take the last part after did:pkh:stellar:{network}:
+                source_parts[source_parts.len() - 1]
             } else {
                 source.as_str()
             };
@@ -633,20 +916,18 @@ impl<'a> MppServer<'a> {
 
         // Issue #430: replay protection — reject transactions whose ledger
         // close time is before the challenge was issued.
-        if let Some(issued_at) = self.challenge_issued_at {
-            if let Some(close_time) = response.latest_ledger_close_time {
-                // The close_time from the RPC response is a unix timestamp
-                // (seconds since epoch) of when the ledger closed.
-                let challenge_age_seconds =
-                    current_time.signed_duration_since(issued_at).to_seconds();
-                if close_time < challenge_age_seconds as u64 {
-                    return Err(MppError::VerificationFailed {
-                        reason: format!(
-                            "transaction ledger close time ({}) is before challenge was issued ({})",
-                            close_time, challenge_age_seconds
-                        ),
-                    });
-                }
+        let issued_at = *self
+            .challenge_issued_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let (Some(issued_at), Some(created_at)) = (issued_at, response.created_at) {
+            if created_at < issued_at.timestamp() {
+                return Err(MppError::VerificationFailed {
+                    reason: format!(
+                        "transaction creation time ({created_at}) is before challenge was issued ({})",
+                        issued_at.timestamp()
+                    ),
+                });
             }
         }
 
@@ -667,7 +948,7 @@ impl<'a> MppServer<'a> {
         asset_contract: Address,
         amount: i128,
         recipient: Address,
-    ) -> Result<Receipt, MppError> {
+    ) -> Result<SettlementOutcome, MppError> {
         if transaction_b64.len() > MAX_TRANSACTION_LEN {
             return Err(MppError::XdrDecodingFailed {
                 reason: format!(
@@ -813,7 +1094,7 @@ impl<'a> MppServer<'a> {
             reason: e.to_string(),
         })?;
 
-        let response = if sponsored {
+        let envelope_to_submit = if sponsored {
             let ScAddress::Account(server_account_id) = self.server_address() else {
                 return Err(MppError::XdrEncodingFailed {
                     reason: "server signer must be an Ed25519 account".to_string(),
@@ -852,7 +1133,8 @@ impl<'a> MppServer<'a> {
                 &simulation.transaction_data,
                 Limits::none(),
             )
-            .map_err(|e| MppError::XdrDecodingFailed {
+            .map_err(|e| MppError::RpcResponseDecodingFailed {
+                method: "simulateTransaction".to_string(),
                 reason: e.to_string(),
             })?;
             let rebuilt = rebuild_for_settlement(
@@ -863,98 +1145,170 @@ impl<'a> MppServer<'a> {
                 soroban_data,
             );
             let network_id = network_id_hash(&self.network_passphrase);
-            let signed_envelope = sign_transaction(rebuilt, self.signer, network_id)?;
-            call_with_timeout(
-                self.config.rpc_timeout,
-                "sendTransaction",
-                self.rpc.send_transaction_polling(&signed_envelope),
-                |e| MppError::SettlementFailed {
-                    reason: e.to_string(),
-                },
-            )
-            .await?
+            sign_transaction(rebuilt, self.signer, network_id)?
         } else {
-            call_with_timeout(
-                self.config.rpc_timeout,
-                "sendTransaction",
-                self.rpc.send_transaction_polling(&envelope),
-                |e| MppError::SettlementFailed {
-                    reason: e.to_string(),
-                },
-            )
-            .await?
+            envelope
         };
 
-        if response.status != "SUCCESS" {
-            return Err(MppError::SettlementFailed {
-                reason: response.status,
-            });
-        }
-
-        Ok(Receipt {
-            method: "stellar".to_string(),
-            reference: response.tx_hash.unwrap_or_default(),
-            status: "success".to_string(),
-            timestamp: Utc::now().to_rfc3339(),
+        let transaction_hash = match call_with_timeout(
+            self.config.rpc_timeout,
+            "sendTransaction",
+            self.rpc.send_transaction(&envelope_to_submit),
+            |e| MppError::SettlementUnknown {
+                reason: e.to_string(),
+            },
+        )
+        .await
+        {
+            Ok(hash) => hex_encode_32(hash.0),
+            Err(MppError::RpcTimeout { method }) if method == "sendTransaction" => {
+                return Err(MppError::SettlementUnknown {
+                    reason: "sendTransaction timed out; the transaction may have been submitted, but RPC returned no hash".to_string(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let pending = PendingSettlement {
+            transaction_hash,
             external_id: expected.external_id.clone(),
-        })
+        };
+        self.wait_for_settlement(pending).await
+    }
+
+    /// Checks the current ledger status of a previously pending transaction.
+    ///
+    /// This performs one bounded `getTransaction` request. Call it again
+    /// while the status is [`SettlementStatus::Pending`]; it never resubmits
+    /// the transaction.
+    pub async fn check_pending_settlement(
+        &self,
+        pending: &PendingSettlement,
+    ) -> Result<SettlementStatus, MppError> {
+        self.query_settlement_status(pending, self.config.rpc_timeout)
+            .await
+    }
+
+    async fn wait_for_settlement(
+        &self,
+        pending: PendingSettlement,
+    ) -> Result<SettlementOutcome, MppError> {
+        let deadline = tokio::time::Instant::now() + self.config.rpc_timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(SettlementOutcome::Pending(pending));
+            }
+            match self.query_settlement_status(&pending, remaining).await {
+                Ok(SettlementStatus::Settled(receipt)) => {
+                    return Ok(SettlementOutcome::Settled(receipt));
+                }
+                Ok(SettlementStatus::Failed {
+                    transaction_hash: _,
+                    reason,
+                }) => return Err(MppError::SettlementFailed { reason }),
+                Ok(SettlementStatus::Pending) => {}
+                Err(MppError::RpcFailed { .. } | MppError::RpcTimeout { .. }) => {
+                    // Submission already returned a hash. Any failure to
+                    // confirm that hash is uncertain, not proof of failure.
+                    return Ok(SettlementOutcome::Pending(pending));
+                }
+                Err(error) => return Err(error),
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(SettlementOutcome::Pending(pending));
+            }
+            tokio::time::sleep(remaining.min(std::time::Duration::from_millis(250))).await;
+        }
+    }
+
+    async fn query_settlement_status(
+        &self,
+        pending: &PendingSettlement,
+        timeout: std::time::Duration,
+    ) -> Result<SettlementStatus, MppError> {
+        let hash_bytes = hex_decode_32(&pending.transaction_hash).ok_or_else(|| {
+            MppError::InvalidCredential {
+                reason: format!(
+                    "invalid transaction hash returned for pending settlement: {}",
+                    pending.transaction_hash
+                ),
+            }
+        })?;
+        let response = call_with_timeout(
+            timeout,
+            "getTransaction",
+            self.rpc.get_transaction(&XdrHash(hash_bytes)),
+            |e| MppError::RpcFailed {
+                reason: e.to_string(),
+            },
+        )
+        .await?;
+        match response.status.as_str() {
+            "SUCCESS" => Ok(SettlementStatus::Settled(Receipt {
+                method: "stellar".to_string(),
+                reference: pending.transaction_hash.clone(),
+                status: "success".to_string(),
+                timestamp: Utc::now().to_rfc3339(),
+                external_id: pending.external_id.clone(),
+            })),
+            "FAILED" => Ok(SettlementStatus::Failed {
+                transaction_hash: pending.transaction_hash.clone(),
+                reason: "Stellar transaction status is FAILED".to_string(),
+            }),
+            _ => Ok(SettlementStatus::Pending),
+        }
     }
 }
 
 /// Compute an HMAC-SHA256 over the challenge parameters to derive a
-    /// bound challenge ID. The input components are concatenated as
-    /// `request_b64|realm|network|intent` with `|` separators, then
-    /// HMAC-SHA256 is applied using the server key. The output is
-    /// base64url-encoded (no padding) for use as the `id` parameter in
-    /// the `WWW-Authenticate: Payment` header.
-    ///
-    /// # Security
-    ///
-    /// This function is the core of the challenge-binding mechanism (issue #429).
-    /// The HMAC binds the challenge parameters to the server key, so that
-    /// `settle_credential` can recompute and verify the ID without server-side
-    /// state. Key rotation is supported: `settle_credential` accepts a valid
-    /// HMAC under any of the configured keys.
-    fn hmac_binding(
-        key: &[u8],
-        request_b64: &str,
-        realm: &str,
-        network: &str,
-        intent: &str,
-    ) -> String {
-        // HMAC-SHA256 RFC 2203: iteration over padded key and message.
-        // The message is split into blocks (64-byte for SHA256), but for
-        // typical challenge sizes (a few hundred bytes), a single block
-        // suffices. We use the full algorithm here for correctness.
-        fn block_pad(key: &[u8], opad_byte: u8) -> Vec<u8> {
-            let mut padded = vec![opad_byte; 64];
-            let len = key.len().min(64);
-            for i in 0..len {
-                padded[i] ^= key[i];
-            }
-            padded
+/// bound challenge ID. The input components are concatenated as
+/// `request_b64|realm|network|intent` with `|` separators, then
+/// HMAC-SHA256 is applied using the server key. The output is
+/// base64url-encoded (no padding) for use as the `id` parameter in
+/// the `WWW-Authenticate: Payment` header.
+///
+/// # Security
+///
+/// This function is the core of the challenge-binding mechanism (issue #429).
+/// The HMAC binds the challenge parameters to the server key, so that
+/// `settle_credential` can recompute and verify the ID without server-side
+/// state. Key rotation is supported: `settle_credential` accepts a valid
+/// HMAC under any of the configured keys.
+fn hmac_binding(key: &[u8], request_b64: &str, realm: &str, network: &str, intent: &str) -> String {
+    // HMAC-SHA256 RFC 2203: iteration over padded key and message.
+    // The message is split into blocks (64-byte for SHA256), but for
+    // typical challenge sizes (a few hundred bytes), a single block
+    // suffices. We use the full algorithm here for correctness.
+    fn block_pad(key: &[u8], opad_byte: u8) -> Vec<u8> {
+        let mut padded = vec![opad_byte; 64];
+        let len = key.len().min(64);
+        for i in 0..len {
+            padded[i] ^= key[i];
         }
-
-        let ipad = block_pad(key, 0x36);
-        let opad = block_pad(key, 0x5c);
-
-        // Inner hash: SHA256(ipad || message)
-        let mut hasher1 = Sha256::new();
-        hasher1.update(&ipad);
-        hasher1.update(request_b64.as_bytes());
-        hasher1.update(realm.as_bytes());
-        hasher1.update(network.as_bytes());
-        hasher1.update(intent.as_bytes());
-        let inner_hash = hasher1.finalize();
-
-        // Outer hash: SHA256(opad || inner_hash)
-        let mut hasher2 = Sha256::new();
-        hasher2.update(&opad);
-        hasher2.update(&inner_hash);
-        let outer_hash = hasher2.finalize();
-
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(outer_hash.as_slice())
+        padded
     }
+
+    let ipad = block_pad(key, 0x36);
+    let opad = block_pad(key, 0x5c);
+
+    // Inner hash: SHA256(ipad || message)
+    let mut hasher1 = Sha256::new();
+    hasher1.update(&ipad);
+    hasher1.update(request_b64.as_bytes());
+    hasher1.update(realm.as_bytes());
+    hasher1.update(network.as_bytes());
+    hasher1.update(intent.as_bytes());
+    let inner_hash = hasher1.finalize();
+
+    // Outer hash: SHA256(opad || inner_hash)
+    let mut hasher2 = Sha256::new();
+    hasher2.update(&opad);
+    hasher2.update(inner_hash);
+    let outer_hash = hasher2.finalize();
+
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(outer_hash.as_slice())
+}
 
 fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
@@ -968,50 +1322,16 @@ fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-
-
-/// Trait for atomic check-and-insert of transaction hashes, replacing the
-/// previous `already_consumed: bool` pattern that was subject to
-/// check-then-act races under concurrency.
-///
-/// Implementations must be `Send + Sync` so they can be shared across
-/// async tasks.  The insert returns `true` if the hash was newly recorded
-/// (was not previously consumed) and `false` if it was already consumed,
-/// guaranteeing that exactly one caller can proceed with settlement for
-/// any given hash.
-pub trait ConsumedHashStore: Send + Sync {
-    /// Atomically insert `hash_hex` if absent.
-    ///
-    /// Returns `true` if the hash was newly inserted (was not previously
-    /// consumed), and `false` if it was already consumed.  This is the
-    /// atomic check‑then‑act step that eliminates the race where two
-    /// concurrent requests could both see `false` and both settle.
-    fn insert_if_absent(&self, hash_hex: &str) -> bool;
-}
-
-/// In‑memory implementation of [`ConsumedHashStore`] backed by a
-/// `Mutex<HashSet<String>>`.  Suitable for single-process deployments; for
-/// multi‑process or distributed deployments implement
-/// [`ConsumedHashStore`] directly (e.g. with a Redis SET NX or a
-/// database unique constraint).
-#[derive(Debug, Default)]
-pub struct InMemoryConsumedHashStore {
-    consumed: std::sync::Mutex<std::collections::HashSet<String>>,
-}
-
-impl ConsumedHashStore for InMemoryConsumedHashStore {
-    fn insert_if_absent(&self, hash_hex: &str) -> bool {
-        let mut set = self
-            .consumed
-            .lock()
-            .expect("consumed hash set lock");
-        if set.contains(hash_hex) {
-            return false;
-        }
-        set.insert(hash_hex.to_string());
-        true
+fn hex_encode_32(bytes: [u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(64);
+    for byte in bytes {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
+    encoded
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1691,19 +2011,9 @@ mod tests {
         );
     }
 
-    /// Audit regression for `settle_credential` (issue #234).
-    ///
-    /// The doc comment distinguishes `MppError::SettlementFailed` (credential
-    /// valid, on-chain submission failed) from `MppError::VerificationFailed`
-    /// (credential rejected before submission).  This test confirms the two
-    /// variants exist and are distinct discriminants, so the promise that
-    /// callers can tell them apart cannot be broken without a compile error
-    /// or an obvious test failure.
-    ///
-    /// Audit result: **clean** — `SettlementFailed` is mapped only from
-    /// `send_transaction_polling` failures (lines 688, 695, 701 of server.rs);
-    /// all pre-submission rejections use `VerificationFailed` or other
-    /// specific variants.
+    /// `SettlementFailed` and `VerificationFailed` remain distinct: the
+    /// former denotes a rejected or definitively failed submission, while
+    /// the latter denotes invalid payment proof.
     #[test]
     fn settlement_failed_and_verification_failed_are_distinct_error_variants() {
         let sf = MppError::SettlementFailed {
