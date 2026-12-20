@@ -21,8 +21,23 @@ impl<'a> MppClient<'a> {
         signer: &dyn sorocharge_signer::Signer,
         network_passphrase: &str,
     ) -> Result<MppResponse, MppError>;
+
+    pub async fn request_with_payment(
+        &self,
+        url: &str,
+        method: reqwest::Method,
+        headers: reqwest::header::HeaderMap,
+        body: Option<Vec<u8>>,
+        signer: &dyn sorocharge_signer::Signer,
+        network_passphrase: &str,
+    ) -> Result<MppResponse, MppError>;
 }
 ```
+
+`get_with_payment` is the GET convenience method. `request_with_payment` repeats the
+provided method, headers, and body after the 402 challenge. For a body, it computes and
+sends the RFC 9530 `Content-Digest`; if the challenge's `digest` does not match, no
+payment credential is signed or sent.
 
 ```rust
 pub struct MppResponse {
@@ -152,6 +167,8 @@ For what each variant usually means in practice and what to check first, see
 | `InvalidChargeRequest { reason }` | The `request` field didn't decode to a valid charge request. |
 | `UnsupportedNetwork { network }` | No CAIP-2 mapping. |
 | `ChallengeExpired` | Past the `expires` timestamp. |
+| `DigestMismatch { expected, actual }` | The request body does not match the challenge's RFC 9530 digest. |
+| `InvalidRequestDigest { reason }` | The computed RFC 9530 digest could not be encoded as an HTTP header. |
 | `Signing(SorochargeError)` | `sorocharge-signer` failed. |
 | `XdrEncodingFailed { reason }` / `XdrDecodingFailed { reason }` | XDR (de)serialization failed. |
 | `InvalidCredential { reason }` | The credential's JSON didn't match the expected shape. |

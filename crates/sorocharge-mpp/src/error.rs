@@ -24,14 +24,9 @@ pub struct MppResponseSnapshot {
 pub enum MppError {
     /// The underlying HTTP request itself failed.
     ///
-    /// Audited return sites, all in `client.rs`: `retry_get`, when every
-    /// attempt of the initial `GET` fails at the transport level (`reason`
-    /// names the last attempt), and the paid retry in `get_with_payment`,
-    /// when that request fails to send. Both match this description. One
-    /// deliberate fold-in: `MppClient::new` also returns this variant when
-    /// the `reqwest` client fails to build, because no request can be made
-    /// without it and the caller's remedy (check the HTTP/TLS environment)
-    /// is the same.
+    /// Returned when the initial or paid HTTP request fails to send, or when
+    /// `MppClient::new` cannot construct its underlying `reqwest` client.
+    /// GET convenience requests also retain their bounded retry behavior.
     HttpRequestFailed { reason: String },
     /// The initial, unpaid request responded with neither `402` nor `200`.
     ///
@@ -58,9 +53,14 @@ pub enum MppError {
         reason: String,
         response: Box<MppResponseSnapshot>,
     },
+    /// The caller's request body does not match the digest required by the
+    /// payment challenge.
+    DigestMismatch { expected: String, actual: String },
+    /// The computed Content-Digest could not be represented as an HTTP header.
+    InvalidRequestDigest { reason: String },
     /// A `402` response carried no `WWW-Authenticate: Payment` challenge.
     ///
-    /// Audited: the only return site is `get_with_payment` in `client.rs`,
+    /// Audited: the only return site is `request_with_payment` in `client.rs`,
     /// when a `402` response has no `WWW-Authenticate` header at all. That
     /// matches this description. A `WWW-Authenticate` header that is present
     /// but does not use the `Payment` scheme is reported as
@@ -73,7 +73,7 @@ pub enum MppError {
     /// Audited return sites:
     /// - `header::parse_payment_auth_params`: the header does not start with
     ///   the `Payment` scheme, or an auth-param has no `=`. Matches.
-    /// - `get_with_payment` in `client.rs`: the header value is not valid
+    /// - `request_with_payment` in `client.rs`: the header value is not valid
     ///   visible ASCII, or `id` (missing or empty), `realm`, `method`,
     ///   `intent` or `request` is missing. Matches.
     /// - `settle_credential` in `server.rs`: the credential's echoed
@@ -85,7 +85,7 @@ pub enum MppError {
     /// The challenge named a payment method other than `"stellar"`.
     ///
     /// Audited return sites, carrying the offending method as `method`:
-    /// - `get_with_payment` in `client.rs`, when the `402` challenge's
+    /// - `request_with_payment` in `client.rs`, when the `402` challenge's
     ///   `method` auth-param is not `"stellar"`.
     /// - `settle_credential` in `server.rs`, when the credential's echoed
     ///   `challenge.method` is not `"stellar"`.
@@ -152,7 +152,7 @@ pub enum MppError {
     ///
     /// Returned when:
     /// - building the charge authorization entry (`build_charge_entry`) fails
-    ///   in `MppClient::get_with_payment`;
+    ///   in `MppClient::request_with_payment`;
     /// - signing that entry (`sign_entry`) fails in the same method;
     /// - the [`Signer`](sorocharge_signer::Signer) fails to sign the outer
     ///   transaction hash, in `sign_transaction`. That runs for the
@@ -178,11 +178,11 @@ pub enum MppError {
     ///   signatures list);
     /// - the transaction hash cannot be computed while signing;
     /// - a finished transaction envelope cannot be serialized to base64 XDR,
-    ///   in `MppClient::get_with_payment`.
+    ///   in `MppClient::request_with_payment`.
     ///
     /// It is also returned for two conditions that are not XDR failures but
     /// have no more specific variant: a signer or payer address that is not
-    /// an Ed25519 account (`sign_transaction`; `MppClient::get_with_payment`,
+    /// an Ed25519 account (`sign_transaction`; `MppClient::request_with_payment`,
     /// both on the unsponsored path and in a final check that applies to
     /// every payment; and the server's own signer in sponsored
     /// settlement). These are deliberate fold-ins: such an address has no
@@ -198,7 +198,7 @@ pub enum MppError {
     ///   base64 `TransactionEnvelope`, in `MppServer::settle_credential`
     ///   (pull mode);
     /// - the `transaction_data` returned by an RPC simulation is not a valid
-    ///   base64 `SorobanTransactionData`, in `MppClient::get_with_payment`
+    ///   base64 `SorobanTransactionData`, in `MppClient::request_with_payment`
     ///   (unsponsored flow) and in the server's sponsored settlement.
     ///
     /// The first case is untrusted input from the payer; the other two are
@@ -326,6 +326,13 @@ impl fmt::Display for MppError {
             ),
             Self::InvalidReceipt { reason, .. } => {
                 write!(f, "invalid Payment-Receipt header: {reason}")
+            }
+            Self::DigestMismatch { expected, actual } => write!(
+                f,
+                "request content digest mismatch: expected {expected}, got {actual}"
+            ),
+            Self::InvalidRequestDigest { reason } => {
+                write!(f, "invalid request content digest: {reason}")
             }
             Self::MissingChallenge => {
                 write!(
