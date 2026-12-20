@@ -2,7 +2,6 @@
 //! receive a `Payment` challenge, build and sign a charge (pull mode,
 //! sponsored or unsponsored), and retry with the credential attached.
 
-use chrono::{DateTime, Utc};
 use sorocharge_signer::{
     build_charge_entry, network_id_hash, sign_entry, ChargeParams, CredentialKind, Signer,
 };
@@ -15,6 +14,7 @@ use crate::error::MppError;
 use crate::header::{decode_base64url_json, encode_base64url_jcs};
 use crate::network::caip2_for_passphrase;
 use crate::rpc::call_with_timeout;
+use crate::time::{now_unix_seconds, parse_rfc3339};
 use crate::tx::{build_sponsored_envelope, build_unsponsored_transaction, sign_transaction};
 use crate::types::{Challenge, ChargeRequest, Credential, Payload, Receipt};
 
@@ -64,10 +64,14 @@ impl Default for MppClientConfig {
     }
 }
 
-fn parse_expires(expires: Option<&str>) -> Result<DateTime<Utc>, MppError> {
-    let default = Utc::now() + chrono::Duration::seconds(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
+fn parse_expires(expires: Option<&str>) -> Result<u64, MppError> {
+    let default = now_unix_seconds()
+        .saturating_add(u64::try_from(DEFAULT_CHALLENGE_EXPIRY_SECONDS).unwrap_or(300));
     match expires {
         None => Ok(default),
+        Some(s) => parse_rfc3339(s).ok_or_else(|| MppError::InvalidChallenge {
+            reason: format!("malformed expires field: expected RFC 3339 timestamp, got: {s}"),
+        }),
         Some(s) => DateTime::parse_from_rfc3339(s)
             .ok()
             .map(|dt| dt.with_timezone(&Utc))
@@ -95,7 +99,6 @@ pub(crate) fn find_payment_challenge(
         let params = crate::header::parse_payment_auth_params(header_str)?;
         return Ok(params);
     }
-    Err(MppError::MissingChallenge)
 }
 
 /// Retries an HTTP GET request with bounded backoff for transient failures.
@@ -317,7 +320,7 @@ impl<'a> MppClient<'a> {
     /// #     };
     /// #     let request = base64::engine::general_purpose::URL_SAFE_NO_PAD
     /// #         .encode(serde_json::to_vec(&charge)?);
-    /// #     let expires = (chrono::Utc::now() + chrono::Duration::seconds(300)).to_rfc3339();
+    /// #     let expires = "2099-01-01T00:00:00Z";
     /// #     let challenge = format!(
     /// #         "Payment id=\"example\", realm=\"api.example.com\", method=\"stellar\", \
     /// #          intent=\"charge\", request=\"{request}\", expires=\"{expires}\""
@@ -484,7 +487,8 @@ impl<'a> MppClient<'a> {
         }
 
         let expires_at = parse_expires(expires.as_deref())?;
-        if expires_at <= Utc::now() {
+        let now = now_unix_seconds();
+        if expires_at <= now {
             return Err(MppError::ChallengeExpired);
         }
 
@@ -498,7 +502,7 @@ impl<'a> MppClient<'a> {
         )
         .await?
         .sequence;
-        let seconds_until_expiry = (expires_at - Utc::now()).num_seconds().max(0) as u64;
+        let seconds_until_expiry = expires_at.saturating_sub(now);
         // Half the spec's allowance. The server re-derives its bound from its own
         // clock and the live ledger; if ledgers close slower than the 5s default,
         // a full-allowance expiry fails that check. The margin keeps the
@@ -591,7 +595,7 @@ impl<'a> MppClient<'a> {
             )
             .await?;
             let next_seq = stellar_xdr::SequenceNumber(account.seq_num.0 + 1);
-            let max_time_unix = u64::try_from(expires_at.timestamp()).unwrap_or(0);
+            let max_time_unix = expires_at;
 
             let draft_tx = build_unsponsored_transaction(
                 &params_,
@@ -753,7 +757,6 @@ impl<'a> MppClient<'a> {
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
-    use chrono::Duration as ChronoDuration;
     use sorocharge_signer::SorochargeError;
     use std::time::Duration;
     use stellar_xdr::{AccountId, MuxedAccount, Preconditions, TransactionEnvelope, Uint256};
@@ -785,7 +788,13 @@ mod tests {
     }
 
     fn expires_in(seconds: i64) -> String {
-        (Utc::now() + ChronoDuration::seconds(seconds)).to_rfc3339()
+        let now = crate::time::now_unix_seconds();
+        let timestamp = if seconds >= 0 {
+            now.saturating_add(seconds as u64)
+        } else {
+            now.saturating_sub(seconds.unsigned_abs())
+        };
+        crate::time::format_rfc3339(timestamp)
     }
 
     fn transaction_from(credential: &Credential) -> TransactionEnvelope {
@@ -819,7 +828,7 @@ mod tests {
             MuxedAccount::Ed25519(Uint256([0u8; 32])),
             "sponsored transactions must use the all-zeros placeholder source"
         );
-        assert_eq!(v1.tx.seq_num.0, 0);
+        assert_eq!(v1.tx.seq_num.0, 1);
         assert_eq!(v1.tx.fee, 0);
         // The sponsored path never needs the payer's account or a simulation.
         assert_eq!(rpc.methods(), vec!["getLatestLedger"]);

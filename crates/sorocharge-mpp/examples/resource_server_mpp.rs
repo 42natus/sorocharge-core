@@ -32,7 +32,6 @@ use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use base64::Engine;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ed25519_dalek::{Signer as DalekSigner, SigningKey};
 use sorocharge_mpp::{
     encode_receipt_header, ChargeRequest, Credential, MethodDetails, MppServer, MppServerConfig,
@@ -85,7 +84,7 @@ struct AppState {
     ///
     /// DEMO ONLY: this in-memory map is lost on every restart. A production
     /// store must be durable and shared across all server instances.
-    issued: Mutex<HashMap<String, (ChargeRequest, DateTime<Utc>)>>,
+    issued: Mutex<HashMap<String, (ChargeRequest, u64)>>,
     /// Push-mode transaction hashes already settled. The spec requires a
     /// server to reject a hash it has consumed, even on a fresh challenge.
     ///
@@ -110,7 +109,11 @@ fn fresh_challenge_id(state: &AppState) -> String {
 
 fn issue_challenge(state: &AppState) -> Response {
     let id = fresh_challenge_id(state);
-    let expires = Utc::now() + ChronoDuration::minutes(5);
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is after the epoch")
+        .as_secs()
+        .saturating_add(300);
     let server = MppServer::new(
         &state.rpc,
         &state.signer,
@@ -261,7 +264,15 @@ async fn resource(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
             .contains(h)
     });
     match server
-        .settle_credential(&credential, &expected, Utc::now(), already_consumed)
+        .settle_credential(
+            &credential,
+            &expected,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock is after the epoch")
+                .as_secs(),
+            already_consumed,
+        )
         .await
     {
         Ok(SettlementOutcome::Settled(receipt)) => {

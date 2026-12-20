@@ -13,7 +13,6 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
@@ -29,6 +28,8 @@ use crate::error::{MppError, MppErrorResponse};
 use crate::header::{build_www_authenticate_header, encode_base64url_jcs};
 use crate::network::caip2_for_passphrase;
 use crate::rpc::call_with_timeout;
+use crate::time::{format_rfc3339, now_unix_seconds, parse_rfc3339};
+use crate::tx::{parse_payment_transaction, rebuild_for_settlement, sign_transaction};
 use crate::tx::{
     parse_payment_transaction, parse_push_payment_transaction, rebuild_for_settlement,
     sign_transaction,
@@ -42,7 +43,6 @@ const DEFAULT_ESTIMATED_LEDGER_SECONDS: u64 = 5;
 const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Fallback challenge validity when `expires` is absent, matching the
 /// spec's own DEFAULT_CHALLENGE_EXPIRY.
-const DEFAULT_CHALLENGE_EXPIRY_SECONDS: u64 = 300;
 
 /// Server configuration. The MPP spec (unlike x402's `exact` scheme on
 /// Stellar) does not mandate a specific default fee ceiling — it only says
@@ -532,7 +532,6 @@ impl<'a> MppServer<'a> {
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use chrono::{Duration, Utc};
     /// use sorocharge_mpp::{
     ///     ChargeRequest, MethodDetails, MppServer, MppServerConfig,
     /// };
@@ -576,7 +575,10 @@ impl<'a> MppServer<'a> {
     ///         fee_payer: true,
     ///     },
     /// };
-    /// let expires = Utc::now() + Duration::minutes(5);
+    /// let expires = std::time::SystemTime::now()
+    ///     .duration_since(std::time::UNIX_EPOCH)?
+    ///     .as_secs()
+    ///     .saturating_add(300);
     ///
     /// let header = server.build_challenge_header(
     ///     "kM9xPqWvT2nJrHsY4aDfEb",
@@ -601,7 +603,7 @@ impl<'a> MppServer<'a> {
         id: &str,
         realm: &str,
         request: &ChargeRequest,
-        expires: DateTime<Utc>,
+        expires: u64,
     ) -> Result<String, MppError> {
         self.validate_charge_request(request)?;
         let request_b64 = encode_base64url_jcs(request)?;
@@ -616,6 +618,12 @@ impl<'a> MppServer<'a> {
         } else {
             id.to_string()
         };
+        Ok(build_www_authenticate_header(
+            &challenge_id,
+            realm,
+            &request_b64,
+            Some(&format_rfc3339(expires)),
+        )?)
         // Record the time the challenge was issued, for replay protection
         // in settle_push_mode (issue #430).
         *self
@@ -683,7 +691,6 @@ impl<'a> MppServer<'a> {
     /// # #[tokio::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// use base64::Engine as _;
-    /// use chrono::Utc;
     /// use sorocharge_mpp::{
     ///     Challenge, ChargeRequest, Credential, MethodDetails, MppError, MppServer,
     ///     MppServerConfig, Payload,
@@ -743,7 +750,7 @@ impl<'a> MppServer<'a> {
     ///         description: None,
     ///         opaque: None,
     ///         digest: None,
-    ///         expires: None,
+    ///         expires: Some("2099-01-01T00:00:00Z".to_string()),
     ///         header: None,
     ///     },
     ///     payload: Payload::Hash {
@@ -755,7 +762,14 @@ impl<'a> MppServer<'a> {
     ///
     /// // `already_consumed` must come from the caller's own replay store.
     /// let result = server
-    ///     .settle_credential(&credential, &expected, Utc::now(), true)
+    ///     .settle_credential(
+    ///         &credential,
+    ///         &expected,
+    ///         std::time::SystemTime::now()
+    ///             .duration_since(std::time::UNIX_EPOCH)?
+    ///             .as_secs(),
+    ///         true,
+    ///     )
     ///     .await;
     ///
     /// assert!(matches!(result, Err(MppError::HashAlreadyConsumed)));
@@ -775,7 +789,7 @@ impl<'a> MppServer<'a> {
         &self,
         credential: &Credential,
         expected: &ChargeRequest,
-        current_time: DateTime<Utc>,
+        current_time: u64,
         already_consumed: bool,
     ) -> Result<SettlementOutcome, MppError> {
     ) -> Result<Receipt, MppError> {
@@ -882,6 +896,13 @@ impl<'a> MppServer<'a> {
             .challenge
             .expires
             .as_deref()
+            .ok_or(MppError::ChallengeExpiresMismatch)
+            .and_then(|value| {
+                parse_rfc3339(value).ok_or_else(|| MppError::MalformedExpires {
+                    reason: format!("invalid expires value: {value:?}"),
+                })
+            })?;
+        if current_time > expires_at {
             .map(|value| {
                 DateTime::parse_from_rfc3339(value)
                     .map(|expires| expires.with_timezone(&Utc))
@@ -1161,6 +1182,7 @@ impl<'a> MppServer<'a> {
             let source_parts: Vec<&str> = source.split(':').collect();
             let source_address = if source_parts.len() >= 5 {
                 // take the last part after did:pkh:stellar:{network}:
+                &source_parts[source_parts.len() - 1]
                 source_parts[source_parts.len() - 1]
             } else {
                 source.as_str()
@@ -1196,7 +1218,7 @@ impl<'a> MppServer<'a> {
             method: "stellar".to_string(),
             reference: hash_hex.to_string(),
             status: "success".to_string(),
-            timestamp: Utc::now().to_rfc3339(),
+            timestamp: format_rfc3339(now_unix_seconds()),
             external_id: expected.external_id.clone(),
         })
     }
@@ -1205,7 +1227,7 @@ impl<'a> MppServer<'a> {
         &self,
         transaction_b64: &str,
         expected: &ChargeRequest,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: u64,
         asset_contract: Address,
         amount: i128,
         recipient: Address,
@@ -1269,9 +1291,7 @@ impl<'a> MppServer<'a> {
         // what verify_entry's ExpirationExceedsAllowance check enforces
         // against expected.valid_until_ledger, so it has to be the real
         // value, not a placeholder.
-        let seconds_until_expiry = expires_at
-            .map(|e| (e - Utc::now()).num_seconds().max(0) as u64)
-            .unwrap_or(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
+        let seconds_until_expiry = expires_at.saturating_sub(now_unix_seconds()).max(1);
         let ledger_timeout = seconds_until_expiry.div_ceil(DEFAULT_ESTIMATED_LEDGER_SECONDS);
         let valid_until_ledger =
             // ledger_timeout is the result of dividing seconds_until_expiry by 5
@@ -1316,9 +1336,7 @@ impl<'a> MppServer<'a> {
                 });
             }
         } else if let Preconditions::Time(bounds) = &tx.cond {
-            let max_allowed = expires_at
-                .map(|e| u64::try_from(e.timestamp()).unwrap_or(0))
-                .unwrap_or(DEFAULT_CHALLENGE_EXPIRY_SECONDS);
+            let max_allowed = expires_at;
             if bounds.max_time.0 > max_allowed {
                 return Err(MppError::VerificationFailed {
                     reason: "timeBounds.maxTime exceeds the challenge expiry".to_string(),
@@ -1483,6 +1501,13 @@ impl<'a> MppServer<'a> {
         }
     }
 
+        Ok(Receipt {
+            method: "stellar".to_string(),
+            reference: response.tx_hash.unwrap_or_default(),
+            status: "success".to_string(),
+            timestamp: format_rfc3339(now_unix_seconds()),
+            external_id: expected.external_id.clone(),
+        })
     async fn query_settlement_status(
         &self,
         pending: &PendingSettlement,
@@ -1590,6 +1615,7 @@ fn hmac_binding(key: &[u8], request_b64: &str, realm: &str, network: &str, inten
     // Outer hash: SHA256(opad || inner_hash)
     let mut hasher2 = Sha256::new();
     hasher2.update(&opad);
+    hasher2.update(&inner_hash);
     hasher2.update(inner_hash);
     let outer_hash = hasher2.finalize();
 
@@ -1660,7 +1686,6 @@ impl ConsumedHashStore for InMemoryConsumedHashStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration as ChronoDuration;
     use sorocharge_signer::{build_charge_entry, sign_entry, CredentialKind};
     use stellar_xdr::{
         AccountId, SequenceNumber, SorobanTransactionData, TransactionV1Envelope, VecM, WriteXdr,
@@ -1834,7 +1859,7 @@ mod tests {
                 description: None,
                 opaque: None,
                 digest: None,
-                expires: None,
+                expires: Some(format_rfc3339(now_unix_seconds().saturating_add(300))),
                 header: None,
             },
             payload,
@@ -1868,7 +1893,7 @@ mod tests {
         let started = std::time::Instant::now();
 
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -1920,7 +1945,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -1950,7 +1975,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert_eq!(
@@ -1981,7 +2006,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), true)
+            .settle_credential(&credential, &expected, now_unix_seconds(), true)
             .await;
 
         assert!(
@@ -2004,8 +2029,7 @@ mod tests {
             },
         );
         // Set expires to a timestamp in the past
-        credential.challenge.expires =
-            Some((Utc::now() - ChronoDuration::seconds(10)).to_rfc3339());
+        credential.challenge.expires = Some(format_rfc3339(now_unix_seconds().saturating_sub(10)));
 
         let server = MppServer::new(
             &rpc_client,
@@ -2014,7 +2038,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -2045,7 +2069,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -2068,8 +2092,7 @@ mod tests {
         let params = charge_params(&payer.address(), valid_until);
         let entry = signed_entry(&params, &payer);
 
-        let max_time =
-            u64::try_from((Utc::now() + ChronoDuration::seconds(400)).timestamp()).expect("time");
+        let max_time = now_unix_seconds().saturating_add(400);
         let tx = build_unsponsored_transaction(
             &params,
             &entry,
@@ -2098,7 +2121,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         match result {
@@ -2134,7 +2157,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -2165,7 +2188,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -2198,7 +2221,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -2227,7 +2250,7 @@ mod tests {
         );
 
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -2265,7 +2288,7 @@ mod tests {
             MppServerConfig::default(),
         );
         let result = server
-            .settle_credential(&credential, &expected, Utc::now(), false)
+            .settle_credential(&credential, &expected, now_unix_seconds(), false)
             .await;
 
         assert!(
@@ -2300,9 +2323,7 @@ mod tests {
         );
 
         let request = charge_request(true);
-        let expires = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .expect("fixed test timestamp")
-            .with_timezone(&Utc);
+        let expires = parse_rfc3339("2026-01-01T00:00:00Z").expect("fixed test timestamp");
 
         let header = server
             .build_challenge_header("test-challenge", "api.example.com", &request, expires)
@@ -2330,7 +2351,7 @@ mod tests {
         assert_eq!(params.get("intent").map(String::as_str), Some("charge"));
         assert_eq!(
             params.get("expires").map(String::as_str),
-            Some("2026-01-01T00:00:00+00:00"),
+            Some("2026-01-01T00:00:00Z"),
             "expires must be the method's rfc3339-formatted argument"
         );
 
@@ -2367,7 +2388,7 @@ mod tests {
             MppServerConfig::default(),
         );
 
-        let expires = Utc::now() + ChronoDuration::minutes(5);
+        let expires = now_unix_seconds().saturating_add(300);
 
         // Same ChargeRequest built twice with every field spelled the
         // same way. JCS is deterministic, so the two header values must
@@ -2409,7 +2430,7 @@ mod tests {
         );
 
         let charge = charge_request(false);
-        let expires = Utc::now() + ChronoDuration::minutes(5);
+        let expires = now_unix_seconds().saturating_add(300);
         let header = server
             .build_challenge_header("test-id", "test.example", &charge, expires)
             .expect("build_challenge_header must succeed for a well-typed ChargeRequest");

@@ -439,7 +439,8 @@ async fn handle_resource(
         let mut out = HeaderMap::new();
         out.insert(
             header::WWW_AUTHENTICATE,
-            HeaderValue::from_str(&challenge).expect("challenge is a valid header value"),
+            HeaderValue::from_str(&challenge.expect("challenge build succeeds"))
+                .expect("challenge is a valid header value"),
         );
         return (StatusCode::PAYMENT_REQUIRED, out).into_response();
     };
