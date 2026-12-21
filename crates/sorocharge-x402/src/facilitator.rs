@@ -9,6 +9,8 @@
 //! does not also ship a server.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::time::Duration;
 
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
@@ -21,7 +23,10 @@ use stellar_xdr::{
 
 use crate::error::X402Error;
 use crate::network::caip2_for_passphrase;
-use crate::tx::{parse_payment_transaction, rebuild_for_settlement, sign_transaction};
+use crate::tx::{
+    parse_payment_transaction, payment_transaction_xdr_limits, rebuild_for_settlement,
+    sign_transaction,
+};
 use crate::types::{
     SettleRequest, SettlementResponse, SupportedKind, SupportedResponse, VerifyRequest,
     VerifyResponse,
@@ -38,27 +43,41 @@ const DEFAULT_MAX_TRANSACTION_FEE_STROOPS: i64 = 50_000;
 /// resource fee.
 pub const MIN_INCLUSION_BUFFER_STROOPS: i64 = 100;
 
+/// Default per-call deadline applied to every Stellar RPC request the
+/// facilitator makes: 30 seconds. Chosen to match the MPP server's default
+/// RPC timeout while staying far below a resource server's request budget.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Facilitator configuration: the fee-safety ceiling and inclusion buffer
 /// the spec makes an operator-configurable circuit breaker rather than a
-/// protocol constant.
+/// protocol constant, plus the per-call timeout that bounds every Stellar
+/// RPC request.
 ///
 /// # Examples
 ///
 /// ```rust
+/// use std::time::Duration;
 /// use sorocharge_x402::FacilitatorConfig;
 ///
 /// let config = FacilitatorConfig {
 ///     max_transaction_fee_stroops: 100_000,
 ///     inclusion_buffer_stroops: 200,
+///     rpc_timeout: Duration::from_secs(30),
 /// };
 ///
 /// assert_eq!(config.max_transaction_fee_stroops, 100_000);
 /// assert_eq!(config.inclusion_buffer_stroops, 200);
+/// assert_eq!(config.rpc_timeout, Duration::from_secs(30));
 /// ```
 #[derive(Debug, Clone)]
 pub struct FacilitatorConfig {
     pub max_transaction_fee_stroops: i64,
     pub inclusion_buffer_stroops: i64,
+    /// Per-call deadline for every Stellar RPC request (`getLatestLedger`,
+    /// `getAccount`, `simulateTransaction`), and the total submission /
+    /// confirmation window for `sendTransaction`. Defaults to 30 seconds
+    /// ([`DEFAULT_RPC_TIMEOUT`]).
+    pub rpc_timeout: Duration,
 }
 
 impl Default for FacilitatorConfig {
@@ -66,6 +85,7 @@ impl Default for FacilitatorConfig {
         Self {
             max_transaction_fee_stroops: DEFAULT_MAX_TRANSACTION_FEE_STROOPS,
             inclusion_buffer_stroops: MIN_INCLUSION_BUFFER_STROOPS,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
         }
     }
 }
@@ -144,6 +164,26 @@ impl<'a> Facilitator<'a> {
         self.signer.address()
     }
 
+    /// Runs one Stellar RPC call under the configured per-call timeout.
+    /// A timeout is reported as [`X402Error::RpcTimeout`], distinct from an
+    /// RPC error that returned before the deadline; both stay distinct from
+    /// `SettlementFailed`.
+    async fn bounded_rpc<F, T, E>(&self, method: &str, call: F) -> Result<T, X402Error>
+    where
+        F: Future<Output = Result<T, E>>,
+        E: std::fmt::Display,
+    {
+        match tokio::time::timeout(self.config.rpc_timeout, call).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(X402Error::RpcFailed {
+                reason: error.to_string(),
+            }),
+            Err(_) => Err(X402Error::RpcTimeout {
+                method: method.to_string(),
+            }),
+        }
+    }
+
     /// Decodes and structurally validates a payment, without touching
     /// chain state beyond a read-only simulation. Returns the parsed
     /// transaction pieces alongside the `ChargeParams` a caller can hand to
@@ -188,7 +228,7 @@ impl<'a> Facilitator<'a> {
 
         let envelope = TransactionEnvelope::from_xdr_base64(
             &request.payment_payload.payload.transaction,
-            Limits::none(),
+            payment_transaction_xdr_limits(),
         )
         .map_err(|e| X402Error::XdrDecodingFailed {
             reason: e.to_string(),
@@ -245,12 +285,8 @@ impl<'a> Facilitator<'a> {
         }
 
         let current_ledger = self
-            .rpc
-            .get_latest_ledger()
-            .await
-            .map_err(|e| X402Error::RpcFailed {
-                reason: e.to_string(),
-            })?
+            .bounded_rpc("getLatestLedger", self.rpc.get_latest_ledger())
+            .await?
             .sequence;
 
         // The spec: "the auth entry expiration ledger MUST NOT exceed
@@ -288,12 +324,11 @@ impl<'a> Facilitator<'a> {
         })?;
 
         let simulation = self
-            .rpc
-            .simulate_transaction_envelope(&envelope, None)
-            .await
-            .map_err(|e| X402Error::RpcFailed {
-                reason: e.to_string(),
-            })?;
+            .bounded_rpc(
+                "simulateTransaction",
+                self.rpc.simulate_transaction_envelope(&envelope, None),
+            )
+            .await?;
         if let Some(error) = simulation.error {
             return Err(X402Error::InvalidPaymentPayload {
                 reason: format!("simulation failed: {error}"),
@@ -490,12 +525,12 @@ impl<'a> Facilitator<'a> {
         };
 
         let account = self
-            .rpc
-            .get_account(&self.facilitator_address().to_string())
-            .await
-            .map_err(|e| X402Error::RpcFailed {
-                reason: e.to_string(),
-            })?;
+            .bounded_rpc(
+                "getAccount",
+                self.rpc
+                    .get_account(&self.facilitator_address().to_string()),
+            )
+            .await?;
         let next_seq_num = SequenceNumber(account.seq_num.0 + 1);
 
         // Refresh Soroban resource data and fee from a settle-time
@@ -513,12 +548,11 @@ impl<'a> Facilitator<'a> {
             signatures: Default::default(),
         });
         let simulation = self
-            .rpc
-            .simulate_transaction_envelope(&sim_envelope, None)
-            .await
-            .map_err(|e| X402Error::RpcFailed {
-                reason: e.to_string(),
-            })?;
+            .bounded_rpc(
+                "simulateTransaction",
+                self.rpc.simulate_transaction_envelope(&sim_envelope, None),
+            )
+            .await?;
         if let Some(error) = simulation.error {
             return Ok(SettlementResponse {
                 success: false,
@@ -591,13 +625,32 @@ impl<'a> Facilitator<'a> {
             unreachable!("sign_transaction always returns a v1 envelope")
         };
 
-        let response = self
-            .rpc
-            .send_transaction_polling(&TransactionEnvelope::Tx(signed_v1.clone()))
-            .await
-            .map_err(|e| X402Error::SettlementFailed {
-                reason: e.to_string(),
-            })?;
+        // `send_transaction_polling` submits and then polls for confirmation.
+        // A timeout here does not prove the transaction failed: it may already
+        // be in flight and can still settle, so it is reported as
+        // `SettlementUnknown`, never `SettlementFailed`.
+        let response = match tokio::time::timeout(
+            self.config.rpc_timeout,
+            self.rpc
+                .send_transaction_polling(&TransactionEnvelope::Tx(signed_v1.clone())),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(e)) => {
+                return Err(X402Error::SettlementFailed {
+                    reason: e.to_string(),
+                });
+            }
+            Err(_) => {
+                return Err(X402Error::SettlementUnknown {
+                    reason: format!(
+                        "sendTransaction polling timed out after {:?}; the transaction may have been submitted and can still settle on-chain",
+                        self.config.rpc_timeout
+                    ),
+                });
+            }
+        };
 
         let transaction_hash = response.tx_hash.unwrap_or_default();
         Ok(SettlementResponse {
@@ -690,12 +743,19 @@ fn tx_source_matches(source: &stellar_xdr::MuxedAccount, address: &Address) -> b
 mod tests {
     use super::*;
     use crate::test_util::{transfer_event_xdr, MockRpc, TestSigner};
-    use crate::tx::build_payment_transaction_envelope;
+    use crate::tx::{
+        build_payment_transaction_envelope, PAYMENT_TRANSACTION_XDR_MAX_DEPTH,
+        PAYMENT_TRANSACTION_XDR_MAX_LEN,
+    };
     use crate::types::{
         PaymentPayload, PaymentRequirements, StellarExtra, StellarPayload, VerifyRequest,
     };
     use sorocharge_signer::{build_charge_entry, sign_entry, ChargeParams, CredentialKind};
-    use stellar_xdr::{MuxedAccount, ReadXdr, TransactionV1Envelope, WriteXdr};
+    use std::time::Duration;
+    use stellar_xdr::{
+        HostFunction, MuxedAccount, OperationBody, ReadXdr, ScVal, ScVec, TransactionEnvelope,
+        TransactionV1Envelope, WriteXdr,
+    };
 
     const NETWORK: &str = "Test SDF Network ; September 2015";
     const CAIP2: &str = "stellar:testnet";
@@ -1149,6 +1209,11 @@ mod tests {
             config.inclusion_buffer_stroops, 100,
             "the spec documents a 100-stroop minimum inclusion buffer"
         );
+        assert_eq!(
+            config.rpc_timeout,
+            std::time::Duration::from_secs(30),
+            "every RPC call defaults to a 30-second per-call timeout"
+        );
     }
 
     /// Issue #159: the public `MIN_INCLUSION_BUFFER_STROOPS` constant is
@@ -1161,5 +1226,219 @@ mod tests {
             MIN_INCLUSION_BUFFER_STROOPS, 100,
             "the spec's minimum inclusion buffer is 100 stroops"
         );
+    }
+
+    fn deeply_nested_scval(depth: usize) -> ScVal {
+        let mut value = ScVal::U32(0);
+        for _ in 0..depth {
+            value = ScVal::Vec(Some(ScVec(
+                vec![value].try_into().expect("nested vec fits"),
+            )));
+        }
+        value
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_deeply_nested_payment_envelope_with_bounded_xdr_limits() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let mut request = request_for(&params, &payer);
+
+        let envelope = TransactionEnvelope::from_xdr_base64(
+            &request.payment_payload.payload.transaction,
+            Limits::none(),
+        )
+        .expect("decode valid envelope");
+        let TransactionEnvelope::Tx(mut v1) = envelope else {
+            panic!("expected a v1 envelope");
+        };
+        let mut operations = v1.tx.operations.to_vec();
+        {
+            let operation = operations.first_mut().expect("exactly one operation");
+            let OperationBody::InvokeHostFunction(invoke) = &mut operation.body else {
+                panic!("expected invokeHostFunction");
+            };
+            let HostFunction::InvokeContract(call) = &mut invoke.host_function else {
+                panic!("expected invokeContract");
+            };
+            let mut args = call.args.to_vec();
+            args[2] = deeply_nested_scval(
+                usize::try_from(PAYMENT_TRANSACTION_XDR_MAX_DEPTH).expect("depth fits usize") + 1,
+            );
+            call.args = args.try_into().expect("args fit VecM");
+        }
+        v1.tx.operations = operations.try_into().expect("operations fit VecM");
+        request.payment_payload.payload.transaction = TransactionEnvelope::Tx(v1)
+            .to_xdr_base64(Limits::none())
+            .expect("encode deeply nested envelope");
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        );
+
+        match facilitator.validate(&request).await {
+            Err(X402Error::XdrDecodingFailed { reason }) => {
+                assert!(
+                    !reason.is_empty(),
+                    "the decode limit reason must be reported"
+                );
+            }
+            other => panic!("expected XdrDecodingFailed for a deep envelope, got {other:?}"),
+        }
+        assert!(
+            rpc.methods().is_empty(),
+            "a depth-limited envelope must fail before any RPC call"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_oversized_payment_envelope_with_bounded_xdr_limits() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let mut request = request_for(&params, &payer);
+        // Programmatic construction bypasses the JSON deserialization bound,
+        // so this exercises the decoder's own length limit as defense in depth.
+        request.payment_payload.payload.transaction =
+            "A".repeat(PAYMENT_TRANSACTION_XDR_MAX_LEN + 1024);
+
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            FacilitatorConfig::default(),
+        );
+
+        match facilitator.validate(&request).await {
+            Err(X402Error::XdrDecodingFailed { reason }) => {
+                assert!(
+                    !reason.is_empty(),
+                    "the decode limit reason must be reported"
+                );
+            }
+            other => panic!("expected XdrDecodingFailed for an oversized envelope, got {other:?}"),
+        }
+        assert!(
+            rpc.methods().is_empty(),
+            "an oversized envelope must fail before any RPC call"
+        );
+    }
+
+    fn short_rpc_timeout_config() -> FacilitatorConfig {
+        FacilitatorConfig {
+            rpc_timeout: Duration::from_millis(50),
+            ..FacilitatorConfig::default()
+        }
+    }
+
+    async fn bounded_call<F, T>(future: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::time::timeout(Duration::from_secs(2), future)
+            .await
+            .expect("the RPC call must return within its configured timeout")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rpc_timeouts_bound_every_facilitator_rpc_call() {
+        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let request = request_for(&params, &payer);
+
+        // 1. validate -> getLatestLedger
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        rpc.hang_method("getLatestLedger");
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            short_rpc_timeout_config(),
+        );
+        let result = bounded_call(facilitator.validate(&request)).await;
+        assert!(
+            matches!(result, Err(X402Error::RpcTimeout { ref method }) if method == "getLatestLedger"),
+            "expected RpcTimeout for getLatestLedger, got {result:?}"
+        );
+
+        // 2. validate -> simulateTransaction
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        rpc.hang_method("simulateTransaction");
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            short_rpc_timeout_config(),
+        );
+        let result = bounded_call(facilitator.validate(&request)).await;
+        assert!(
+            matches!(result, Err(X402Error::RpcTimeout { ref method }) if method == "simulateTransaction"),
+            "expected RpcTimeout for validate simulateTransaction, got {result:?}"
+        );
+
+        // 3. settle -> getAccount (implemented by the RPC client over
+        // getLedgerEntries)
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        rpc.hang_method("getLedgerEntries");
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            short_rpc_timeout_config(),
+        );
+        let result = bounded_call(facilitator.settle(&request)).await;
+        assert!(
+            matches!(result, Err(X402Error::RpcTimeout { ref method }) if method == "getAccount"),
+            "expected RpcTimeout for getAccount, got {result:?}"
+        );
+
+        // 4. settle -> simulateTransaction (the second simulation call)
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        rpc.hang_method_after("simulateTransaction", 1);
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            short_rpc_timeout_config(),
+        );
+        let result = bounded_call(facilitator.settle(&request)).await;
+        assert!(
+            matches!(result, Err(X402Error::RpcTimeout { ref method }) if method == "simulateTransaction"),
+            "expected RpcTimeout for settle simulateTransaction, got {result:?}"
+        );
+
+        // 5. settle -> sendTransaction / polling
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+        rpc.hang_method("sendTransaction");
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let facilitator = Facilitator::new(
+            &rpc_client,
+            &facilitator_signer,
+            NETWORK.to_string(),
+            short_rpc_timeout_config(),
+        );
+        let result = bounded_call(facilitator.settle(&request)).await;
+        match result {
+            Err(X402Error::SettlementUnknown { reason }) => {
+                assert!(
+                    reason.contains("may have been submitted"),
+                    "the pending-settlement wording must be carried, got {reason:?}"
+                );
+            }
+            other => panic!("expected SettlementUnknown for sendTransaction, got {other:?}"),
+        }
     }
 }

@@ -10,8 +10,9 @@ use sorocharge_signer::SorochargeError;
 pub enum X402Error {
     /// An HTTP request to the resource server was attempted and failed at
     /// the transport level (connection, TLS, timeout) — no HTTP response
-    /// was received. Returned for the initial unpaid `GET` (after its
-    /// bounded retries are exhausted) and for the payment-bearing retry.
+    /// was received. Returned for the initial unpaid request (after its
+    /// bounded retries are exhausted when it is a plain `GET`) and for the
+    /// payment-bearing retry.
     ///
     /// A failure on the payment-bearing retry means the signed credential
     /// may already have reached the server; see
@@ -25,6 +26,15 @@ pub enum X402Error {
     /// non-transient configuration failure: retrying the same call will not
     /// succeed, whereas a failed request may.
     HttpClientBuildFailed { reason: String },
+    /// A caller-supplied request header name or value could not be encoded
+    /// as an HTTP header. Returned by `PaymentRequestBuilder::header` before
+    /// any request is sent.
+    InvalidRequestHeader { reason: String },
+    /// A request body was supplied as a stream rather than a buffered byte
+    /// slice. The x402 flow must replay the exact same body on the paid
+    /// retry, so a one-shot streaming body is refused before any request is
+    /// sent. Buffer the bytes first (for example with `PaymentRequestBuilder::body`).
+    StreamingBodyNotSupported,
     /// The initial, unpaid request to the resource responded with neither
     /// `402` (payment required) nor `200` (already paid / free), which this
     /// client does not know how to continue from. No payment credential has
@@ -42,6 +52,12 @@ pub enum X402Error {
     UnexpectedStatusAfterPayment { status: u16 },
     /// A `402` response carried no `PAYMENT-REQUIRED` header.
     MissingPaymentRequiredHeader,
+    /// The server's `PAYMENT-RESPONSE` header was present on a successful
+    /// response but could not be decoded as base64-encoded
+    /// `SettlementResponse` JSON. Returned inside
+    /// [`PaymentResponse::settlement`](crate::PaymentResponse::settlement)
+    /// while the HTTP response itself (and its body) remains available.
+    InvalidPaymentResponse { reason: String },
     /// The server's payment terms in the `PAYMENT-REQUIRED` header were
     /// malformed. Specifically, one of:
     ///
@@ -174,8 +190,20 @@ pub enum X402Error {
     /// `settle`. Each wraps a failed RPC call, matching this description.
     /// Note that a failed `sendTransaction` or `getTransaction` poll is not
     /// reported here: once verification has passed, `settle` reports those
-    /// as [`X402Error::SettlementFailed`] instead.
+    /// as [`X402Error::SettlementFailed`] instead, except a timeout, which is
+    /// reported as [`X402Error::SettlementUnknown`] because the transaction
+    /// may still have landed.
     RpcFailed { reason: String },
+    /// A Stellar RPC call exceeded the facilitator's configured per-call
+    /// timeout (`FacilitatorConfig::rpc_timeout`). `method` names the RPC
+    /// method whose deadline elapsed (`getLatestLedger`, `getAccount`, or
+    /// `simulateTransaction`).
+    ///
+    /// Distinct from [`X402Error::RpcFailed`], which is an RPC call that
+    /// returned an error before its deadline. A `sendTransaction` polling
+    /// timeout does not mean the transaction failed and is reported as
+    /// [`X402Error::SettlementUnknown`] instead.
+    RpcTimeout { method: String },
     /// The settlement-time simulation-derived fee exceeded the configured
     /// safety ceiling.
     ///
@@ -198,8 +226,18 @@ pub enum X402Error {
     /// `SUCCESS` does not return this variant: `settle` returns `Ok` with a
     /// `SettlementResponse` whose `success` is `false` and whose
     /// `error_reason` carries that status, per the x402 `/settle` response
-    /// shape.
+    /// shape. A timeout while submitting or polling returns
+    /// [`X402Error::SettlementUnknown`] instead, since the payment may have
+    /// been submitted.
     SettlementFailed { reason: String },
+    /// The transaction was submitted (or may have been submitted) but the
+    /// facilitator timed out waiting for `sendTransaction` / confirmation.
+    ///
+    /// Unlike [`X402Error::SettlementFailed`], this does **not** mean the
+    /// settlement failed: the transaction may already be in flight and can
+    /// still settle on-chain. Callers must not blindly re-sign and resend;
+    /// reconcile the transaction before retrying.
+    SettlementUnknown { reason: String },
 }
 
 impl fmt::Display for X402Error {
@@ -209,6 +247,13 @@ impl fmt::Display for X402Error {
             Self::HttpClientBuildFailed { reason } => {
                 write!(f, "failed to build HTTP client: {reason}")
             }
+            Self::InvalidRequestHeader { reason } => {
+                write!(f, "invalid request header: {reason}")
+            }
+            Self::StreamingBodyNotSupported => write!(
+                f,
+                "streaming request bodies are not supported: buffer the body so it can be replayed on the paid retry"
+            ),
             Self::UnexpectedStatus { status } => {
                 write!(f, "unexpected HTTP status {status} (expected 402 or 200)")
             }
@@ -219,6 +264,9 @@ impl fmt::Display for X402Error {
             ),
             Self::MissingPaymentRequiredHeader => {
                 write!(f, "402 response is missing the PAYMENT-REQUIRED header")
+            }
+            Self::InvalidPaymentResponse { reason } => {
+                write!(f, "invalid PAYMENT-RESPONSE header: {reason}")
             }
             Self::InvalidPaymentRequired { reason } => {
                 write!(f, "invalid PAYMENT-REQUIRED header: {reason}")
@@ -248,6 +296,9 @@ impl fmt::Display for X402Error {
                 "facilitator's own address appears where the safety checks forbid it"
             ),
             Self::RpcFailed { reason } => write!(f, "Stellar RPC call failed: {reason}"),
+            Self::RpcTimeout { method } => {
+                write!(f, "Stellar RPC call {method} timed out")
+            }
             Self::FeeExceedsCeiling {
                 fee_stroops,
                 ceiling_stroops,
@@ -256,6 +307,9 @@ impl fmt::Display for X402Error {
                 "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
+            Self::SettlementUnknown { reason } => {
+                write!(f, "settlement status is unknown: {reason}")
+            }
         }
     }
 }
