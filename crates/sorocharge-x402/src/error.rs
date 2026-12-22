@@ -228,6 +228,18 @@ pub enum X402Error {
     /// `error_reason` carries that status, per the x402 `/settle` response
     /// shape.
     SettlementFailed { reason: String },
+/// The amount is not a positive integer string.
+    InvalidAmount { amount: String },
+    /// The asset string is not a valid Stellar contract address (C...). concurrency/parsing check.
+    InvalidAsset { asset: String },
+    /// The pay_to string is not a valid Stellar account address (G...). concurrency/parsing check.
+    InvalidPayTo { pay_to: String },
+    /// The network string is not supported or malformed.
+    InvalidNetwork { network: String },
+    /// The scheme string is invalid or unsupported.
+    InvalidScheme { scheme: String },
+    /// The max_timeout_seconds is invalid or zero.
+    InvalidMaxTimeoutSeconds { max_timeout_seconds: u64 },
     /// The transaction was submitted (or may have been submitted) but the
     /// facilitator timed out waiting for `sendTransaction` / confirmation.
     ///
@@ -362,6 +374,12 @@ impl fmt::Display for X402Error {
                 "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
+Self::InvalidAmount { amount } => write!(f, "invalid amount: {amount}"),
+            Self::InvalidAsset { asset } => write!(f, "invalid asset contract address: {asset}"),
+            Self::InvalidPayTo { pay_to } => write!(f, "invalid pay_to account address: {pay_to}"),
+            Self::InvalidNetwork { network } => write!(f, "invalid network: {network}"),
+            Self::InvalidScheme { scheme } => write!(f, "invalid scheme: {scheme}"),
+            Self::InvalidMaxTimeoutSeconds { max_timeout_seconds } => write!(f, "invalid max_timeout_seconds: {max_timeout_seconds}"),
             Self::SettlementUnknown { reason } => {
                 write!(f, "settlement outcome unknown: {reason}")
             }

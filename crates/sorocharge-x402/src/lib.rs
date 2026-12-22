@@ -39,6 +39,7 @@ pub use types::{
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
+    pub use crate::facilitator::fuzz_verify_request_json;
     pub use crate::tx::{
         parse_payment_transaction, payment_transaction_xdr_limits, TransferArgs,
         PAYMENT_TRANSACTION_XDR_MAX_DEPTH, PAYMENT_TRANSACTION_XDR_MAX_LEN,

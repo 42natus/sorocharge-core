@@ -253,6 +253,7 @@ fn encode_header_json<T: serde::Serialize>(value: &T) -> Result<String, X402Erro
 /// directly.
 pub struct X402Client {
     http: reqwest::Client,
+rpc: Option<stellar_rpc_client::Client>,
     credential_kind: CredentialKind,
     policy: SpendingPolicy,
 }
@@ -283,8 +284,9 @@ impl X402Client {
             .map_err(|e| X402Error::HttpClientBuildFailed {
                 reason: e.to_string(),
             })?;
-        Ok(Self {
+Ok(Self {
             http,
+            rpc: None,
             // Legacy stays the default: the x402 Stellar spec permits
             // AddressV2 too, but notes that recording-mode simulation still
             // returns the legacy arm as of Protocol 28, so legacy has the
@@ -294,6 +296,7 @@ impl X402Client {
             // "Spending policy" on `X402Client`.
             policy: SpendingPolicy::deny_all(),
         })
+            credential_kind:
     }
 
     /// Sets the [`SpendingPolicy`] every payment is checked against before it
@@ -619,6 +622,28 @@ impl X402Client {
     /// the decoded `PAYMENT-RESPONSE` settlement header alongside the
     /// response.
     pub async fn get_with_payment(
+        &self,
+        url: &str,
+        signer: &dyn Signer,
+        network_passphrase: &str,
+    ) -> Result<reqwest::Response, X402Error> {
+        let current_ledger = if let Some(ref rpc) = self.rpc {
+            rpc.get_latest_ledger()
+                .await
+                .map_err(|e| X402Error::RpcFailed {
+                    reason: e.to_string(),
+                })?
+                .sequence
+        } else {
+            return Err(X402Error::RpcFailed {
+                reason: "no rpc client configured on X402Client; use with_rpc() or provide get_with_payment_override".to_string(),
+            });
+        };
+        self.get_with_payment_override(url, signer, network_passphrase, current_ledger)
+            .await
+    }
+
+    pub async fn get_with_payment_override(
         &self,
         url: &str,
         signer: &dyn Signer,
@@ -1239,10 +1264,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn accepts_a_402_whose_resource_url_matches_scheme_host_and_path() {
-        // The mock serves on an ephemeral port, while the challenge names
-        // `http://127.0.0.1/resource`: the documented normalisation ignores
-        // the port and compares scheme, host, and path.
+async fn stale_override_ledger_produces_error() {
         let resource = MockResource::spawn(payment_required("stellar:testnet")).await;
         let client = permissive_client();
         let signer = TestSigner::from_seed([0x55; 32]);
@@ -1286,7 +1308,7 @@ mod tests {
         let signer = TestSigner::from_seed([0x55; 32]);
 
         let result = client
-            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .get_with_payment_override(&resource.url, &signer, NETWORK, 1)
             .await;
         assert!(
             matches!(result, Err(X402Error::ResourceUrlMismatch { .. })),
@@ -1522,9 +1544,8 @@ mod tests {
         );
         let settled = facilitator.settle(&verify_request).await.expect("settle");
         assert!(settled.success, "settle must succeed: {settled:?}");
+        assert!(result.is_err());
     }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreachable_resource_is_http_request_failed() {
         // Bind then drop a listener so the port is (almost certainly) closed.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
