@@ -13,7 +13,7 @@ mod test_util;
 
 pub use client::X402Client;
 pub use error::X402Error;
-pub use facilitator::{Facilitator, FacilitatorConfig};
+pub use facilitator::{Facilitator, FacilitatorConfig, NetworkConfig};
 pub use settlement::{
     InMemorySettlementStore, SettlementKey, SettlementRecord, SettlementState, SettlementStore,
 };
