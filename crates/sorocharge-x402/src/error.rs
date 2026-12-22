@@ -191,15 +191,29 @@ pub enum X402Error {
     /// Verification succeeded but on-chain settlement failed.
     ///
     /// Audited: the only return site is `settle` in `facilitator.rs`, when
-    /// `send_transaction_polling` (submission via `sendTransaction`, then
-    /// polling `getTransaction`) returns an error after every verification
-    /// check has passed. This matches the description; no mismatch found.
+    /// `sendTransaction` or polling `getTransaction` returns an error after
+    /// every verification check has passed, or when a duplicate call gives up
+    /// waiting for the original. The transaction may still land: repeating
+    /// `settle` with the same request looks it up without submitting again.
     /// A transaction that is submitted but ends in a status other than
     /// `SUCCESS` does not return this variant: `settle` returns `Ok` with a
     /// `SettlementResponse` whose `success` is `false` and whose
     /// `error_reason` carries that status, per the x402 `/settle` response
     /// shape.
     SettlementFailed { reason: String },
+    /// `extra.areFeesSponsored` was `false`. The `exact` scheme on Stellar
+    /// defines only the facilitator-sponsored flow, so there is no transaction
+    /// shape either side could use without contradicting the flag.
+    ///
+    /// Returned by the client when every `accepts[]` entry it could otherwise
+    /// pay is unsponsored (nothing has been signed), and by the facilitator's
+    /// request validation when either the payment requirements or the payload's
+    /// `accepted` terms are.
+    UnsponsoredFeesUnsupported,
+    /// The [`SettlementStore`](crate::SettlementStore) could not be read or
+    /// written, or held an invalid record. Nothing is submitted without a
+    /// recorded claim, so a payment not yet broadcast stays that way.
+    SettlementStoreFailed { reason: String },
 }
 
 impl fmt::Display for X402Error {
@@ -256,6 +270,14 @@ impl fmt::Display for X402Error {
                 "settlement fee {fee_stroops} stroops exceeds ceiling {ceiling_stroops} stroops"
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
+            Self::UnsponsoredFeesUnsupported => write!(
+                f,
+                "extra.areFeesSponsored is false, but the exact scheme on Stellar only defines \
+                 facilitator-sponsored fees"
+            ),
+            Self::SettlementStoreFailed { reason } => {
+                write!(f, "settlement store failed: {reason}")
+            }
         }
     }
 }

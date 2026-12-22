@@ -2324,6 +2324,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "sorocharge-signer",
  "stellar-rpc-client",
  "stellar-strkey",

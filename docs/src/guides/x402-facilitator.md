@@ -17,8 +17,13 @@ let facilitator = Facilitator::new(
     &facilitator_signer,                      // your fee-sponsoring key, impl Signer
     "Test SDF Network ; September 2015".to_string(),
     FacilitatorConfig::default(),
-);
+)?;
 ```
+
+`new` fails with `UnsupportedNetwork` for any passphrase other than pubnet's or testnet's.
+
+Build one `Facilitator` and share it between requests: it holds the record of settled
+payments and the sequence counter. An instance created per request loses both.
 
 `FacilitatorConfig` has two fields, both stroop amounts: `max_transaction_fee_stroops`
 (default `50_000`) is a safety ceiling on the settlement-time simulation-derived fee — a
@@ -46,9 +51,36 @@ if !settlement.success {
 a prior `verify` call, and re-checks everything itself, per the spec's "`/settle` MUST
 perform full verification independently."
 
+## Repeated and concurrent settles
+
+You pay a fee for every submission, so `settle` submits each payment (identified by the
+authorization entry's payer and nonce) at most once. A repeat returns the original
+outcome, and a concurrent duplicate waits for the call already settling it. The same
+nonce with different terms is refused.
+
+This also means a repeated `settle` reports `success` for a payment that was settled
+earlier. If each payment should unlock a resource only once, track the returned
+`transaction` hash in your resource server.
+
+The default record is in memory. To deduplicate across processes or restarts, implement
+`SettlementStore` over shared storage:
+
+```rust
+let facilitator = facilitator.with_settlement_store(Arc::new(my_store));
+```
+
+Stellar accepts one pending transaction per source account, so a single account settles
+about one payment per ledger and further calls queue. Add funded channel accounts, used by
+nothing else, to settle that many more payments at once:
+
+```rust
+let facilitator = facilitator.with_channel_accounts([&channel_1 as &dyn Signer, &channel_2]);
+```
+
 ## What gets checked
 
-Both calls run, in order: protocol fields (`x402Version`, `scheme`, matching `network`),
+Both calls run, in order: protocol fields (`x402Version`, `scheme`, matching `network`,
+`extra.areFeesSponsored` being `true`),
 transaction structure (exactly one `invokeHostFunction`, a bare `transfer(from, to,
 amount)`, no sub-invocations), the credential type (legacy or `AddressV2` only — never
 `AddressWithDelegates`), the facilitator-safety checks (your own address can't appear as
