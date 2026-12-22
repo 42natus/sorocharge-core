@@ -145,13 +145,29 @@ fn escape_quoted_string(value: &str) -> Result<String, MppError> {
 /// `"charge"` challenge.
 ///
 /// Values for `id`, `realm`, and `expires` are escaped per RFC 9110 so that
-/// characters like `"` and `\` do not break the header syntax.
+/// characters like `"` and `\` do not break the header syntax. `request_b64`
+/// is emitted as-is, so it must already be base64url without padding (what
+/// `encode_base64url_jcs` produces). Anything outside that alphabet is
+/// refused with [`MppError::InvalidChallenge`] rather than producing a header
+/// that does not parse back to the same values.
 pub fn build_www_authenticate_header(
     id: &str,
     realm: &str,
     request_b64: &str,
     expires: Option<&str>,
 ) -> Result<String, MppError> {
+    // `request` is not escaped: the spec defines it as base64url of the JCS
+    // charge request, which never needs it. A value outside that alphabet
+    // (a `"` or `\` above all) would end the quoted-string early, as the
+    // nightly roundtrip_payment_challenge fuzz run found, so refuse it.
+    if !request_b64
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(MppError::InvalidChallenge {
+            reason: format!("request is not unpadded base64url: `{request_b64}`"),
+        });
+    }
     let escaped_id = escape_quoted_string(id)?;
     let escaped_realm = escape_quoted_string(realm)?;
     let mut header = format!(
@@ -445,6 +461,32 @@ mod tests {
             prop_assert_eq!(params.get("realm").map(String::as_str), Some(realm.as_str()));
             prop_assert_eq!(params.get("expires").map(String::as_str), Some(expires.as_str()));
         }
+    }
+
+    #[test]
+    fn builder_rejects_a_request_outside_the_base64url_alphabet() {
+        for request in ["\"", "\\", "a,b", "a b", "abc=", "a+b", "a/b", "é"] {
+            assert!(
+                matches!(
+                    build_www_authenticate_header("id", "realm", request, None),
+                    Err(MppError::InvalidChallenge { .. })
+                ),
+                "request {request:?} must be refused"
+            );
+        }
+        assert!(build_www_authenticate_header("id", "realm", "eyJh-_09", None).is_ok());
+    }
+
+    /// The nightly `roundtrip_payment_challenge` fuzz run's crash input
+    /// (base64 `JdsiQA==`, committed to that target's corpus): it decodes to
+    /// id `%`, an empty realm, request `"` and expires `@`. The builder used to
+    /// emit `request="""`, which parsed back as a different request.
+    #[test]
+    fn the_nightly_fuzz_crash_input_is_refused_instead_of_misparsed() {
+        assert!(matches!(
+            build_www_authenticate_header("%", "", "\"", Some("@")),
+            Err(MppError::InvalidChallenge { .. })
+        ));
     }
 
     #[test]
