@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
@@ -505,8 +507,13 @@ impl<'a> Facilitator<'a> {
             return Err(X402Error::UnsponsoredFeesUnsupported);
         }
 
-        let envelope = TransactionEnvelope::from_xdr_base64(
-            &request.payment_payload.payload.transaction,
+        let tx_bytes = BASE64
+            .decode(&request.payment_payload.payload.transaction)
+            .map_err(|e| X402Error::XdrDecodingFailed {
+                reason: format!("invalid base64: {e}"),
+            })?;
+        let envelope = TransactionEnvelope::from_xdr(
+            tx_bytes.as_slice(),
             payment_transaction_xdr_limits(),
         )
         .map_err(|e| X402Error::XdrDecodingFailed {
@@ -541,6 +548,13 @@ impl<'a> Facilitator<'a> {
         ))
     }
 
+    /// Runs the pure, offline part of verification ([`Self::decode`]) on a
+    /// request and discards the decoded payment. Exposed under the `fuzzing`
+    /// feature so the fuzz target can exercise it without an RPC connection.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn decode_offline(&self, request: &VerifyRequest) -> Result<(), X402Error> {
+        self.decode(request).map(|_| ())
+    }
     /// Fully validates a payment, without touching chain state beyond a
     /// read-only simulation. A passing return already carries a verified
     /// signature.
@@ -1240,6 +1254,63 @@ fn tx_source_matches(source: &stellar_xdr::MuxedAccount, address: &Address) -> b
     }
 }
 
+/// Entry point for the `verify_request_json` fuzz target.
+///
+/// Deserializes `data` as the `/verify` and `/settle` JSON body and, when it
+/// parses, runs the facilitator's offline checks on it: protocol fields,
+/// sponsorship, network routing, envelope decoding and the
+/// facilitator-address safety rules. The RPC-dependent half of
+/// `Facilitator::validate` (simulation, ledger lookups) is never reached, and
+/// the RPC client points at a closed local port, so the target stays offline.
+///
+/// Returns `true` if the bytes were a well-formed request that passed the
+/// offline checks. Malformed input must come back as an error, never a panic.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_verify_request_json(data: &[u8]) -> bool {
+    use std::sync::OnceLock;
+
+    struct OfflineSigner;
+
+    impl Signer for OfflineSigner {
+        fn sign_preimage(
+            &self,
+            _preimage: &[u8],
+        ) -> Result<[u8; 64], sorocharge_signer::SorochargeError> {
+            Ok([0u8; 64])
+        }
+
+        fn address(&self) -> Address {
+            ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                [0xFA; 32],
+            ))))
+        }
+    }
+
+    static RPC: OnceLock<stellar_rpc_client::Client> = OnceLock::new();
+    static SIGNER: OfflineSigner = OfflineSigner;
+
+    let Ok(request) = serde_json::from_slice::<VerifyRequest>(data) else {
+        return false;
+    };
+    if RPC.get().is_none() {
+        let Ok(client) = stellar_rpc_client::Client::new("http://127.0.0.1:1") else {
+            return false;
+        };
+        let _ = RPC.set(client);
+    }
+    let Some(rpc) = RPC.get() else {
+        return false;
+    };
+    let Ok(facilitator) = Facilitator::new(
+        rpc,
+        &SIGNER,
+        "Test SDF Network ; September 2015".to_string(),
+        FacilitatorConfig::default(),
+    ) else {
+        return false;
+    };
+    facilitator.decode_offline(&request).is_ok()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1356,6 +1427,29 @@ mod tests {
         )]
     }
 
+    /// The fuzz entry point accepts a real signed request and survives
+    /// malformed, truncated and wrongly shaped JSON without panicking.
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn fuzz_entry_point_accepts_valid_requests_and_rejects_malformed_ones() {
+        let payer = TestSigner::from_seed([0x11; 32]);
+        let params = charge_params(&payer.address());
+        let request = request_for(&params, &payer);
+        let json = serde_json::to_vec(&request).expect("serialize request");
+        assert!(crate::fuzzing::fuzz_verify_request_json(&json));
+
+        assert!(!crate::fuzzing::fuzz_verify_request_json(b""));
+        assert!(!crate::fuzzing::fuzz_verify_request_json(b"{"));
+        assert!(!crate::fuzzing::fuzz_verify_request_json(b"[]"));
+        assert!(!crate::fuzzing::fuzz_verify_request_json(
+            &json[..json.len() / 2]
+        ));
+
+        let mut wrong_version = request.clone();
+        wrong_version.x402_version = 1;
+        let json = serde_json::to_vec(&wrong_version).expect("serialize request");
+        assert!(!crate::fuzzing::fuzz_verify_request_json(&json));
+    }
     /// A payment naming a CAIP-2 network identifier with no mapping on this
     /// facilitator must fail as `UnsupportedNetwork`, carrying the offending
     /// identifier back — not as a generic payload or signature error.

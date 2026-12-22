@@ -136,6 +136,10 @@ jobs:
         working-directory: tests/golden_vectors
         run: node generate.mjs
 
+      - name: Generate x402 golden vectors
+        working-directory: tests/golden_vectors
+        run: node generate_x402.mjs
+
       - name: Diff generated fixtures against committed fixtures
         run: git diff --exit-code -- tests/golden_vectors/fixtures
 
@@ -222,6 +226,10 @@ jobs:
             target: parse_payment_auth_params
           - crate: sorocharge-mpp
             target: roundtrip_payment_challenge
+          - crate: sorocharge-mpp
+            target: decode_credential_and_charge_request
+          - crate: sorocharge-x402
+            target: verify_request_json
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
