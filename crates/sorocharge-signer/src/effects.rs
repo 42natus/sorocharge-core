@@ -167,12 +167,18 @@ pub fn verify_transfer_effects(
             }
             // `[mint, to, …]`: the host emits this only when the sender is the
             // asset's issuer, so the missing half of the movement is the payer.
+            // We must verify that the issuer matches the payer.
             "mint" => {
                 let Some(ScVal::Address(to)) = body.topics.get(1) else {
                     return Err(SorochargeError::SimulationEventsMalformed {
                         reason: "mint event lacks a `to` address topic".to_string(),
                     });
                 };
+                if issuer.as_ref() != Some(payer) {
+                    return Err(SorochargeError::UnexpectedBalanceChange {
+                        reason: "mint event where payer is not the asset issuer".to_string(),
+                    });
+                }
                 BalanceEffect::Mint {
                     to: to.clone(),
                     amount: event_amount(&name, &body.data)?,
