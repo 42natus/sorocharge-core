@@ -1223,6 +1223,77 @@ mod tests {
         );
     }
 
+    /// Loads a document the pinned reference x402 package generated
+    /// (`tests/golden_vectors/generate_x402.mjs`), checking which package and
+    /// version produced it.
+    fn reference_document(name: &str) -> serde_json::Value {
+        let path = format!(
+            "{}/../../tests/golden_vectors/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = std::fs::read(path).expect("x402 golden fixture must exist");
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("x402 golden fixture must be valid JSON");
+        assert_eq!(fixture["referencePackage"], "@x402/stellar");
+        assert!(fixture["referenceVersion"].is_string());
+        fixture["document"].take()
+    }
+
+    /// Deserializes a reference document into `T`, serializes it back, and
+    /// requires the result to be semantically equal (same keys and values;
+    /// key order is irrelevant). A renamed, dropped or wrongly optional field
+    /// shows up here as a difference.
+    fn assert_reference_round_trip<T>(name: &str) -> T
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let document = reference_document(name);
+        let typed: T = serde_json::from_value(document.clone())
+            .unwrap_or_else(|e| panic!("{name}: reference document does not deserialize: {e}"));
+        let reserialized = serde_json::to_value(&typed).expect("serialize");
+        assert_eq!(
+            reserialized, document,
+            "{name}: round trip through the Rust type changed the document"
+        );
+        typed
+    }
+
+    #[test]
+    fn x402_payment_required_golden_vector_round_trips() {
+        let value: PaymentRequired = assert_reference_round_trip("x402_payment_required.json");
+        assert_eq!(value.x402_version, 2);
+        assert_eq!(value.accepts.len(), 1);
+        assert!(value.accepts[0].extra.are_fees_sponsored);
+    }
+
+    #[test]
+    fn x402_payment_payload_golden_vector_round_trips() {
+        let value: PaymentPayload = assert_reference_round_trip("x402_payment_payload.json");
+        assert_eq!(value.x402_version, 2);
+        assert_eq!(value.accepted.scheme, "exact");
+    }
+
+    #[test]
+    fn x402_verify_request_golden_vector_round_trips() {
+        let value: VerifyRequest = assert_reference_round_trip("x402_verify_request.json");
+        assert_eq!(
+            value.payment_payload.accepted.pay_to,
+            value.payment_requirements.pay_to
+        );
+    }
+
+    #[test]
+    fn x402_settlement_response_golden_vector_round_trips() {
+        let value: SettlementResponse =
+            assert_reference_round_trip("x402_settlement_response.json");
+        assert!(value.success);
+    }
+
+    #[test]
+    fn x402_supported_response_golden_vector_round_trips() {
+        let value: SupportedResponse = assert_reference_round_trip("x402_supported_response.json");
+        assert_eq!(value.kinds.len(), 1);
+    }
     #[test]
     fn oversized_transaction_envelope_is_rejected_at_deserialization() {
         let accepted: serde_json::Value = serde_json::from_str(PAYMENT_REQUIREMENTS_JSON)
