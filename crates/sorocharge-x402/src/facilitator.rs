@@ -9,19 +9,30 @@
 //! does not also ship a server.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
     Signer,
 };
 use stellar_xdr::{
-    AccountId, Limits, PublicKey, ReadXdr, ScAddress, SequenceNumber, SorobanCredentials,
-    TransactionEnvelope, TransactionExt, Uint256,
+    AccountId, Hash, Limits, PublicKey, ReadXdr, ScAddress, SequenceNumber, SorobanCredentials,
+    TransactionEnvelope, TransactionExt, Uint256, WriteXdr,
 };
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::error::X402Error;
 use crate::network::caip2_for_passphrase;
-use crate::tx::{parse_payment_transaction, rebuild_for_settlement, sign_transaction};
+use crate::settlement::{
+    ClaimGuard, InMemorySettlementStore, SettlementKey, SettlementRecord, SettlementState,
+    SettlementStore,
+};
+use crate::tx::{
+    parse_payment_transaction, rebuild_for_settlement, sign_transaction, TransferArgs,
+};
 use crate::types::{
     SettleRequest, SettlementResponse, SupportedKind, SupportedResponse, VerifyRequest,
     VerifyResponse,
@@ -37,6 +48,12 @@ const DEFAULT_MAX_TRANSACTION_FEE_STROOPS: i64 = 50_000;
 /// The spec's required minimum inclusion buffer added to the simulated
 /// resource fee.
 pub const MIN_INCLUSION_BUFFER_STROOPS: i64 = 100;
+/// How long a duplicate `settle` waits for the call that owns the payment.
+const DUPLICATE_WAIT: Duration = Duration::from_secs(60);
+/// How often a waiting duplicate re-checks the outcome.
+const DUPLICATE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Slack added to a settlement record's retention, over the entry's lifetime.
+const RETENTION_MARGIN_SECONDS: u64 = 3_600;
 
 /// Facilitator configuration: the fee-safety ceiling and inclusion buffer
 /// the spec makes an operator-configurable circuit breaker rather than a
@@ -70,20 +87,125 @@ impl Default for FacilitatorConfig {
     }
 }
 
-fn credential_address(credentials: &SorobanCredentials) -> Option<Address> {
+fn credential_address_and_nonce(credentials: &SorobanCredentials) -> Option<(&Address, i64)> {
     match credentials {
-        SorobanCredentials::Address(c) => Some(c.address.clone()),
-        SorobanCredentials::AddressV2(c) => Some(c.address.clone()),
+        SorobanCredentials::Address(c) => Some((&c.address, c.nonce)),
+        SorobanCredentials::AddressV2(c) => Some((&c.address, c.nonce)),
         SorobanCredentials::SourceAccount | SorobanCredentials::AddressWithDelegates(_) => None,
+    }
+}
+
+/// Whether RPC answered `sendTransaction` with status `ERROR`: the network
+/// refused the transaction, so it cannot land and no fee was charged. Any
+/// other error leaves open that it was accepted.
+fn is_definite_rejection(error: &stellar_rpc_client::Error) -> bool {
+    match error {
+        // The client reports transport and JSON-RPC failures through the same
+        // variant, marked by this prefix.
+        stellar_rpc_client::Error::TransactionSubmissionFailed(reason) => {
+            !reason.starts_with("No status yet")
+        }
+        stellar_rpc_client::Error::MissingError => true,
+        _ => false,
+    }
+}
+
+fn is_bad_sequence(error: &stellar_rpc_client::Error) -> bool {
+    is_definite_rejection(error) && error.to_string().to_ascii_lowercase().contains("txbadseq")
+}
+
+/// One fee-paying account and its next sequence number.
+///
+/// The lock is held from choosing a sequence number until the transaction is
+/// confirmed. stellar-core queues at most one pending transaction per source
+/// account, so overlapping submissions from one account would be turned away
+/// even with distinct sequence numbers; concurrency comes from more lanes.
+struct Lane<'a> {
+    signer: &'a dyn Signer,
+    /// `None` means unknown: read it from the ledger before the next use.
+    next_sequence: Mutex<Option<i64>>,
+}
+
+impl<'a> Lane<'a> {
+    fn new(signer: &'a dyn Signer) -> Self {
+        Self {
+            signer,
+            next_sequence: Mutex::new(None),
+        }
+    }
+}
+
+/// A payment that passed the checks needing no chain state.
+struct DecodedPayment {
+    envelope: TransactionEnvelope,
+    transfer: TransferArgs,
+    tx: stellar_xdr::Transaction,
+    auth_entry: stellar_xdr::SorobanAuthorizationEntry,
+}
+
+impl DecodedPayment {
+    fn settlement_key(&self) -> Result<SettlementKey, X402Error> {
+        credential_address_and_nonce(&self.auth_entry.credentials)
+            .map(|(payer, nonce)| SettlementKey {
+                payer: payer.to_string(),
+                nonce,
+            })
+            .ok_or(X402Error::ForbiddenCredentialType)
+    }
+
+    /// Binds a recorded outcome to the exact signed entry and terms, so that
+    /// reusing a settled nonce under other terms cannot claim its success.
+    fn fingerprint(&self, request: &SettleRequest) -> Result<String, X402Error> {
+        let entry =
+            self.auth_entry
+                .to_xdr(Limits::none())
+                .map_err(|e| X402Error::XdrEncodingFailed {
+                    reason: e.to_string(),
+                })?;
+        let requirements = serde_json::to_vec(&request.payment_requirements).map_err(|e| {
+            X402Error::InvalidPaymentPayload {
+                reason: e.to_string(),
+            }
+        })?;
+        let mut hasher = Sha256::new();
+        // The entry is self-delimiting XDR, so concatenation is unambiguous.
+        hasher.update(&entry);
+        hasher.update(&requirements);
+        Ok(Hash(hasher.finalize().into()).to_string())
+    }
+}
+
+fn failure(
+    network: &str,
+    payer: Option<String>,
+    transaction: String,
+    reason: String,
+) -> SettlementResponse {
+    SettlementResponse {
+        success: false,
+        error_reason: Some(reason),
+        payer,
+        transaction,
+        network: network.to_string(),
+        amount: None,
     }
 }
 
 /// The x402 facilitator: verifies and settles `exact`-scheme payments on
 /// Stellar, sponsoring transaction fees from its own account.
+///
+/// Build one and share it between requests. It remembers which payments it
+/// has settled and which sequence numbers it has used; an instance created
+/// per request has no memory of either.
 pub struct Facilitator<'a> {
     rpc: &'a stellar_rpc_client::Client,
-    signer: &'a dyn Signer,
+    /// Never empty: the first lane is the facilitator's own account.
+    lanes: Vec<Lane<'a>>,
+    next_lane: AtomicUsize,
+    store: Arc<dyn SettlementStore>,
     network_passphrase: String,
+    /// The CAIP-2 identifier of `network_passphrase`.
+    network: &'static str,
     config: FacilitatorConfig,
 }
 
@@ -121,46 +243,100 @@ impl<'a> Facilitator<'a> {
     ///     &signer,
     ///     "Test SDF Network ; September 2015".to_string(),
     ///     FacilitatorConfig::default(),
-    /// );
+    /// )?;
     /// # Ok(())
     /// # }
     /// ```
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`X402Error::UnsupportedNetwork`] if `network_passphrase` is
+    /// neither pubnet's nor testnet's.
     pub fn new(
         rpc: &'a stellar_rpc_client::Client,
         signer: &'a dyn Signer,
         network_passphrase: String,
         config: FacilitatorConfig,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, X402Error> {
+        let network = caip2_for_passphrase(&network_passphrase)?;
+        Ok(Self {
             rpc,
-            signer,
+            lanes: vec![Lane::new(signer)],
+            next_lane: AtomicUsize::new(0),
+            store: Arc::new(InMemorySettlementStore::default()),
             network_passphrase,
+            network,
             config,
+        })
+    }
+
+    /// Adds fee-paying accounts to settle from in parallel. Each must be a
+    /// funded account that nothing else submits from.
+    ///
+    /// Stellar accepts one pending transaction per source account, so one
+    /// account settles about one payment per ledger and further calls queue.
+    /// Every channel account adds one more concurrent settlement. An account
+    /// already in use by this facilitator is ignored.
+    #[must_use]
+    pub fn with_channel_accounts(
+        mut self,
+        signers: impl IntoIterator<Item = &'a dyn Signer>,
+    ) -> Self {
+        for signer in signers {
+            if !self.is_own_address(&signer.address()) {
+                self.lanes.push(Lane::new(signer));
+            }
         }
+        self
     }
 
-    fn facilitator_address(&self) -> Address {
-        self.signer.address()
+    /// Replaces the default [`InMemorySettlementStore`], for example with one
+    /// shared between processes.
+    #[must_use]
+    pub fn with_settlement_store(mut self, store: Arc<dyn SettlementStore>) -> Self {
+        self.store = store;
+        self
     }
 
-    /// Decodes and structurally validates a payment, without touching
-    /// chain state beyond a read-only simulation. Returns the parsed
-    /// transaction pieces alongside the `ChargeParams` a caller can hand to
-    /// `sorocharge_signer::verify_entry` — which this function has already
-    /// called once, so a passing return here already carries a verified
-    /// signature.
-    async fn validate(
-        &self,
-        request: &VerifyRequest,
-    ) -> Result<
-        (
-            stellar_xdr::Transaction,
-            stellar_xdr::SorobanAuthorizationEntry,
-            ChargeParams,
-        ),
-        X402Error,
-    > {
+    fn is_own_address(&self, address: &Address) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| lane.signer.address() == *address)
+    }
+
+    /// Locks an idle fee-paying account, or queues for one if all are busy.
+    async fn acquire_lane(&self) -> (&Lane<'a>, MutexGuard<'_, Option<i64>>) {
+        let start = self.next_lane.fetch_add(1, Ordering::Relaxed) % self.lanes.len();
+        let (before, from_start) = self.lanes.split_at(start);
+        for lane in from_start.iter().chain(before) {
+            if let Ok(guard) = lane.next_sequence.try_lock() {
+                return (lane, guard);
+            }
+        }
+        let lane = &self.lanes[start];
+        (lane, lane.next_sequence.lock().await)
+    }
+
+    async fn ledger_next_sequence(&self, signer: &dyn Signer) -> Result<i64, X402Error> {
+        let account = self
+            .rpc
+            .get_account(&signer.address().to_string())
+            .await
+            .map_err(|e| X402Error::RpcFailed {
+                reason: e.to_string(),
+            })?;
+        account
+            .seq_num
+            .0
+            .checked_add(1)
+            .ok_or_else(|| X402Error::RpcFailed {
+                reason: "facilitator account's sequence number is exhausted".to_string(),
+            })
+    }
+
+    /// The checks that need no chain state: protocol fields, sponsorship,
+    /// transaction shape, and the facilitator-safety rules.
+    fn decode(&self, request: &VerifyRequest) -> Result<DecodedPayment, X402Error> {
         if request.x402_version != 2 {
             return Err(X402Error::InvalidPaymentPayload {
                 reason: format!("unsupported x402Version {}", request.x402_version),
@@ -179,11 +355,17 @@ impl<'a> Facilitator<'a> {
                     .to_string(),
             });
         }
-        let expected_network = caip2_for_passphrase(&self.network_passphrase)?;
-        if request.payment_requirements.network != expected_network {
+        if request.payment_requirements.network != self.network {
             return Err(X402Error::UnsupportedNetwork {
                 network: request.payment_requirements.network.clone(),
             });
+        }
+        // The spec defines only the sponsored flow. Settling anything else
+        // would pay a fee that one side was told is not sponsored.
+        if !request.payment_requirements.extra.are_fees_sponsored
+            || !request.payment_payload.accepted.extra.are_fees_sponsored
+        {
+            return Err(X402Error::UnsponsoredFeesUnsupported);
         }
 
         let envelope = TransactionEnvelope::from_xdr_base64(
@@ -195,24 +377,48 @@ impl<'a> Facilitator<'a> {
         })?;
         let (transfer, tx, auth_entry) = parse_payment_transaction(&envelope)?;
 
-        let facilitator = self.facilitator_address();
-        if let Some(op) = tx.operations.first() {
-            if let Some(op_source) = &op.source_account {
-                if tx_source_matches(op_source, &facilitator) {
-                    return Err(X402Error::FacilitatorAddressConflict);
-                }
+        let op_source = tx
+            .operations
+            .first()
+            .and_then(|op| op.source_account.as_ref());
+        let credential = credential_address_and_nonce(&auth_entry.credentials);
+        for lane in &self.lanes {
+            let own = lane.signer.address();
+            if op_source.is_some_and(|source| tx_source_matches(source, &own))
+                || tx_source_matches(&tx.source_account, &own)
+                || transfer.from == own
+                || credential.is_some_and(|(address, _)| *address == own)
+            {
+                return Err(X402Error::FacilitatorAddressConflict);
             }
         }
-        if tx_source_matches(&tx.source_account, &facilitator) {
-            return Err(X402Error::FacilitatorAddressConflict);
-        }
-        if transfer.from == facilitator {
-            return Err(X402Error::FacilitatorAddressConflict);
-        }
-        if credential_address(&auth_entry.credentials).as_ref() == Some(&facilitator) {
-            return Err(X402Error::FacilitatorAddressConflict);
-        }
 
+        Ok(DecodedPayment {
+            envelope,
+            transfer,
+            tx,
+            auth_entry,
+        })
+    }
+
+    /// Fully validates a payment, without touching chain state beyond a
+    /// read-only simulation. A passing return already carries a verified
+    /// signature.
+    async fn validate(&self, request: &VerifyRequest) -> Result<ChargeParams, X402Error> {
+        self.validate_decoded(request, &self.decode(request)?).await
+    }
+
+    async fn validate_decoded(
+        &self,
+        request: &VerifyRequest,
+        payment: &DecodedPayment,
+    ) -> Result<ChargeParams, X402Error> {
+        let DecodedPayment {
+            envelope,
+            transfer,
+            auth_entry,
+            ..
+        } = payment;
         let requirements = &request.payment_requirements;
         let asset_contract =
             requirements
@@ -289,7 +495,7 @@ impl<'a> Facilitator<'a> {
 
         let simulation = self
             .rpc
-            .simulate_transaction_envelope(&envelope, None)
+            .simulate_transaction_envelope(envelope, None)
             .await
             .map_err(|e| X402Error::RpcFailed {
                 reason: e.to_string(),
@@ -310,7 +516,7 @@ impl<'a> Facilitator<'a> {
             reason: e.to_string(),
         })?;
 
-        Ok((tx, auth_entry, params))
+        Ok(params)
     }
 
     /// `POST /verify`: read-only validation, per spec §7.1.
@@ -349,7 +555,7 @@ impl<'a> Facilitator<'a> {
     ///     &signer,
     ///     "Test SDF Network ; September 2015".to_string(),
     ///     FacilitatorConfig::default(),
-    /// );
+    /// )?;
     /// let request: VerifyRequest = serde_json::from_str(
     ///     r#"{
     ///       "x402Version": 0,
@@ -385,7 +591,7 @@ impl<'a> Facilitator<'a> {
     /// ```
     pub async fn verify(&self, request: &VerifyRequest) -> Result<VerifyResponse, X402Error> {
         match self.validate(request).await {
-            Ok((_, _, params)) => Ok(VerifyResponse {
+            Ok(params) => Ok(VerifyResponse {
                 is_valid: true,
                 invalid_reason: None,
                 payer: Some(params.payer.to_string()),
@@ -403,6 +609,19 @@ impl<'a> Facilitator<'a> {
     /// transaction with the facilitator as source account, re-simulates to
     /// derive a fresh fee and resource footprint, signs, submits, and polls
     /// for confirmation.
+    ///
+    /// Safe to repeat: a payment is submitted at most once. A repeat of a
+    /// settled payment returns the original outcome, and a concurrent
+    /// duplicate waits for the call already settling it. This means a
+    /// `success` can describe a payment that was settled earlier, so a
+    /// resource server that must serve each payment only once has to track
+    /// the returned `transaction` hash itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`X402Error::SettlementFailed`] if submission failed or its
+    /// outcome could not be confirmed; repeating the call with the same
+    /// request looks the outcome up again. See [`X402Error`] for the others.
     ///
     /// # Example
     ///
@@ -435,7 +654,7 @@ impl<'a> Facilitator<'a> {
     ///         &signer,
     ///         "Test SDF Network ; September 2015".to_string(),
     ///         FacilitatorConfig::default(),
-    ///     );
+    ///     )?;
     ///
     ///     let requirements = PaymentRequirements {
     ///         scheme: "exact".to_string(),
@@ -463,53 +682,159 @@ impl<'a> Facilitator<'a> {
     /// }
     /// ```
     pub async fn settle(&self, request: &SettleRequest) -> Result<SettlementResponse, X402Error> {
-        let network = request.payment_requirements.network.clone();
-        let (tx, _auth_entry, params) = match self.validate(request).await {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(SettlementResponse {
-                    success: false,
-                    error_reason: Some(e.to_string()),
-                    payer: None,
-                    transaction: String::new(),
-                    network,
-                    amount: None,
-                });
+        let network = request.payment_requirements.network.as_str();
+        let payment = match self.decode(request) {
+            Ok(payment) => payment,
+            Err(e) => return Ok(failure(network, None, String::new(), e.to_string())),
+        };
+        let key = payment.settlement_key()?;
+        let fingerprint = payment.fingerprint(request)?;
+        let deadline = Instant::now() + DUPLICATE_WAIT;
+
+        loop {
+            // Looked up before validating: once a payment has landed its nonce
+            // is spent, so simulating a legitimate repeat would fail.
+            if let Some(record) = self.store.get(&key)? {
+                match self
+                    .existing_outcome(request, &key, &fingerprint, record)
+                    .await?
+                {
+                    Some(outcome) => return Ok(outcome),
+                    None if Instant::now() >= deadline => {
+                        return Err(X402Error::SettlementFailed {
+                            reason: "this payment is already being settled and its outcome is \
+                                     not known yet"
+                                .to_string(),
+                        });
+                    }
+                    None => tokio::time::sleep(DUPLICATE_POLL_INTERVAL).await,
+                }
+                continue;
             }
+
+            let params = match self.validate_decoded(request, &payment).await {
+                Ok(params) => params,
+                // A duplicate may have landed since the lookup above, which
+                // makes this simulation fail; report its outcome instead.
+                Err(_) if self.store.get(&key)?.is_some() => continue,
+                Err(e) => return Ok(failure(network, None, String::new(), e.to_string())),
+            };
+
+            // Claimed only now that the signature is verified, so a forged
+            // entry cannot block someone else's nonce.
+            let retain_for = Duration::from_secs(
+                request
+                    .payment_requirements
+                    .max_timeout_seconds
+                    .saturating_mul(2)
+                    .saturating_add(RETENTION_MARGIN_SECONDS),
+            );
+            if self.store.claim(&key, &fingerprint, retain_for)?.is_none() {
+                return self.submit_claimed(network, &key, &payment, &params).await;
+            }
+        }
+    }
+
+    /// The outcome of a payment that is already recorded, or `None` while it
+    /// is still undecided. Never submits anything.
+    async fn existing_outcome(
+        &self,
+        request: &SettleRequest,
+        key: &SettlementKey,
+        fingerprint: &str,
+        record: SettlementRecord,
+    ) -> Result<Option<SettlementResponse>, X402Error> {
+        let requirements = &request.payment_requirements;
+        if record.fingerprint != fingerprint {
+            return Ok(Some(failure(
+                &requirements.network,
+                None,
+                String::new(),
+                "authorization nonce was already used by a different payment".to_string(),
+            )));
+        }
+        let transaction = match record.state {
+            SettlementState::Settled(response) => return Ok(Some(response)),
+            SettlementState::InFlight => return Ok(None),
+            SettlementState::Submitted { transaction } => transaction,
         };
 
-        let ScAddress::Account(facilitator_account_id) = self.facilitator_address() else {
-            return Ok(SettlementResponse {
-                success: false,
-                error_reason: Some("facilitator signer must be an Ed25519 account".to_string()),
-                payer: None,
-                transaction: String::new(),
-                network,
-                amount: None,
-            });
-        };
-
-        let account = self
-            .rpc
-            .get_account(&self.facilitator_address().to_string())
-            .await
-            .map_err(|e| X402Error::RpcFailed {
-                reason: e.to_string(),
+        // The submitting call may have been cancelled or timed out, so look
+        // the transaction up rather than relying on it to finish.
+        let hash: Hash = transaction
+            .parse()
+            .map_err(|_| X402Error::SettlementStoreFailed {
+                reason: format!("recorded transaction hash is invalid: {transaction}"),
             })?;
-        let next_seq_num = SequenceNumber(account.seq_num.0 + 1);
+        let response =
+            self.rpc
+                .get_transaction(&hash)
+                .await
+                .map_err(|e| X402Error::SettlementFailed {
+                    reason: e.to_string(),
+                })?;
+        let outcome = match response.status.as_str() {
+            "SUCCESS" => SettlementResponse {
+                success: true,
+                error_reason: None,
+                payer: Some(key.payer.clone()),
+                transaction,
+                network: requirements.network.clone(),
+                amount: Some(requirements.amount.clone()),
+            },
+            "FAILED" => failure(
+                &requirements.network,
+                Some(key.payer.clone()),
+                transaction,
+                "FAILED".to_string(),
+            ),
+            _ => return Ok(None),
+        };
+        // The outcome is final either way; if recording it fails, the next
+        // repeat simply looks it up again.
+        let _ = self
+            .store
+            .update(key, SettlementState::Settled(outcome.clone()));
+        Ok(Some(outcome))
+    }
+
+    /// Submits a payment this call has claimed.
+    async fn submit_claimed(
+        &self,
+        network: &str,
+        key: &SettlementKey,
+        payment: &DecodedPayment,
+        params: &ChargeParams,
+    ) -> Result<SettlementResponse, X402Error> {
+        let mut claim = ClaimGuard::new(self.store.as_ref(), key);
+        let payer = Some(params.payer.to_string());
+
+        let (lane, mut next_sequence) = self.acquire_lane().await;
+        let ScAddress::Account(source) = lane.signer.address() else {
+            return Ok(failure(
+                network,
+                None,
+                String::new(),
+                "facilitator signer must be an Ed25519 account".to_string(),
+            ));
+        };
+        let mut sequence = match *next_sequence {
+            Some(sequence) => sequence,
+            None => self.ledger_next_sequence(lane.signer).await?,
+        };
+        *next_sequence = Some(sequence);
 
         // Refresh Soroban resource data and fee from a settle-time
         // simulation of the tx as the facilitator will actually submit it
         // (same operations/auth, facilitator source/sequence).
-        let unsigned_for_sim = rebuild_for_settlement(
-            &tx,
-            facilitator_account_id.clone(),
-            0,
-            next_seq_num.clone(),
-            TransactionExt::V0,
-        );
         let sim_envelope = TransactionEnvelope::Tx(stellar_xdr::TransactionV1Envelope {
-            tx: unsigned_for_sim,
+            tx: rebuild_for_settlement(
+                &payment.tx,
+                source.clone(),
+                0,
+                SequenceNumber(sequence),
+                TransactionExt::V0,
+            ),
             signatures: Default::default(),
         });
         let simulation = self
@@ -520,14 +845,12 @@ impl<'a> Facilitator<'a> {
                 reason: e.to_string(),
             })?;
         if let Some(error) = simulation.error {
-            return Ok(SettlementResponse {
-                success: false,
-                error_reason: Some(format!("settlement simulation failed: {error}")),
-                payer: Some(params.payer.to_string()),
-                transaction: String::new(),
+            return Ok(failure(
                 network,
-                amount: None,
-            });
+                payer,
+                String::new(),
+                format!("settlement simulation failed: {error}"),
+            ));
         }
         if let Err(e) = verify_transfer_effects(
             &simulation.events,
@@ -536,26 +859,18 @@ impl<'a> Facilitator<'a> {
             &params.recipient,
             params.amount,
         ) {
-            return Ok(SettlementResponse {
-                success: false,
-                error_reason: Some(format!("settlement effects rejected: {e}")),
-                payer: Some(params.payer.to_string()),
-                transaction: String::new(),
+            return Ok(failure(
                 network,
-                amount: None,
-            });
+                payer,
+                String::new(),
+                format!("settlement effects rejected: {e}"),
+            ));
         }
 
+        // A resource fee beyond i64::MAX saturates, and so always fails the
+        // ceiling check rather than wrapping to a small fee.
         let fee = i64::try_from(simulation.min_resource_fee)
             .unwrap_or(i64::MAX)
-            // simulation.min_resource_fee is u64; i64::MAX is 9.2e18 while
-            // u64::MAX is 1.8e19, so the conversion can lose the top bit.
-            // However, realistic Stellar resource fees are always orders of
-            // magnitude below this ceiling. The unwrap_or(i64::MAX) ensures we
-            // never silently saturate to a wrong value; instead we get i64::MAX
-            // which will then fail the fee > ceiling check (since 2^63-1 > 50_000),
-            // causing the settlement to be refused rather than submitting a
-            // transaction with a spuriously high fee.
             .saturating_add(self.config.inclusion_buffer_stroops);
         if fee > self.config.max_transaction_fee_stroops {
             return Err(X402Error::FeeExceedsCeiling {
@@ -571,52 +886,91 @@ impl<'a> Facilitator<'a> {
             reason: e.to_string(),
         })?;
 
-        let final_tx = rebuild_for_settlement(
-            &tx,
-            facilitator_account_id,
-            u32::try_from(fee).unwrap_or(u32::MAX), // fee is i64 from the simulation + inclusion buffer. u32::MAX is
-            // 4.3e9 stroops (~0.039 XLM). Real Stellar fees are typically
-            // < 10_000 stroops. unwrap_or(u32::MAX) ensures we never silently
-            // saturate a fee that's genuinely too high; the FeeExceedsCeiling
-            // check above will already have refused such cases. If fee somehow
-            // exceeds u32::MAX (extremely unlikely), the transaction won't be
-            // submited with an maximal fee rather than erroring out of band.
-            next_seq_num,
-            TransactionExt::V1(soroban_data),
-        );
-
         let network_id = network_id_hash(&self.network_passphrase);
-        let signed_envelope = sign_transaction(final_tx, self.signer, network_id)?;
-        let TransactionEnvelope::Tx(signed_v1) = &signed_envelope else {
-            unreachable!("sign_transaction always returns a v1 envelope")
+        let mut resynced = false;
+        let hash = loop {
+            let final_tx = rebuild_for_settlement(
+                &payment.tx,
+                source.clone(),
+                // Only reachable above u32::MAX if the operator set a ceiling
+                // that high; the network fee field cannot hold more.
+                u32::try_from(fee).unwrap_or(u32::MAX),
+                SequenceNumber(sequence),
+                TransactionExt::V1(soroban_data.clone()),
+            );
+            let hash =
+                Hash(
+                    final_tx
+                        .hash(network_id)
+                        .map_err(|e| X402Error::XdrEncodingFailed {
+                            reason: format!("transaction hash: {e}"),
+                        })?,
+                );
+            let envelope = sign_transaction(final_tx, lane.signer, network_id)?;
+
+            // Recorded before sending: if this call dies after the network
+            // accepts the transaction, a repeat finds the hash and does not
+            // submit again.
+            self.store.update(
+                key,
+                SettlementState::Submitted {
+                    transaction: hash.to_string(),
+                },
+            )?;
+            claim.armed = false;
+            // Unknown until confirmed, so any early exit forces a resync.
+            *next_sequence = None;
+
+            let Err(error) = self.rpc.send_transaction(&envelope).await else {
+                break hash;
+            };
+            if is_definite_rejection(&error) {
+                claim.armed = true;
+                if is_bad_sequence(&error) && !resynced {
+                    resynced = true;
+                    self.store.update(key, SettlementState::InFlight)?;
+                    sequence = self.ledger_next_sequence(lane.signer).await?;
+                    continue;
+                }
+            }
+            return Err(X402Error::SettlementFailed {
+                reason: error.to_string(),
+            });
         };
 
-        let response = self
-            .rpc
-            .send_transaction_polling(&TransactionEnvelope::Tx(signed_v1.clone()))
-            .await
-            .map_err(|e| X402Error::SettlementFailed {
-                reason: e.to_string(),
-            })?;
-
-        let transaction_hash = response.tx_hash.unwrap_or_default();
-        Ok(SettlementResponse {
-            success: response.status == "SUCCESS",
-            error_reason: if response.status == "SUCCESS" {
-                None
-            } else {
-                Some(response.status)
+        let outcome = match self.rpc.get_transaction_polling(&hash, None).await {
+            Ok(_) => SettlementResponse {
+                success: true,
+                error_reason: None,
+                payer,
+                transaction: hash.to_string(),
+                network: network.to_string(),
+                amount: Some(params.amount.to_string()),
             },
-            payer: Some(params.payer.to_string()),
-            transaction: transaction_hash,
-            network,
-            amount: Some(params.amount.to_string()),
-        })
+            // While polling, this variant means the transaction was included
+            // in a ledger and failed there.
+            Err(stellar_rpc_client::Error::TransactionSubmissionFailed(_)) => {
+                failure(network, payer, hash.to_string(), "FAILED".to_string())
+            }
+            Err(e) => {
+                return Err(X402Error::SettlementFailed {
+                    reason: format!("transaction {hash} is unconfirmed: {e}"),
+                });
+            }
+        };
+        // Included in a ledger, successfully or not: the sequence is spent.
+        *next_sequence = sequence.checked_add(1);
+        // The payment is final on-chain; if recording that fails, a repeat
+        // still finds the submitted hash and looks it up.
+        let _ = self
+            .store
+            .update(key, SettlementState::Settled(outcome.clone()));
+        Ok(outcome)
     }
 
     /// `GET /supported`: advertises `exact` on whichever Stellar network
-    /// this facilitator instance was configured for, and its own signer
-    /// address.
+    /// this facilitator instance was configured for, and the address
+    /// of every account it settles from.
     ///
     /// # Examples
     ///
@@ -645,7 +999,7 @@ impl<'a> Facilitator<'a> {
     ///     &signer,
     ///     "Test SDF Network ; September 2015".to_string(),
     ///     FacilitatorConfig::default(),
-    /// );
+    /// ).unwrap();
     ///
     /// let supported = facilitator.supported();
     /// assert_eq!(supported.kinds.len(), 1);
@@ -654,19 +1008,19 @@ impl<'a> Facilitator<'a> {
     /// ```
     #[must_use]
     pub fn supported(&self) -> SupportedResponse {
-        let network = caip2_for_passphrase(&self.network_passphrase)
-            .unwrap_or("stellar:testnet")
-            .to_string();
         let mut signers = BTreeMap::new();
         signers.insert(
             "stellar:*".to_string(),
-            vec![self.facilitator_address().to_string()],
+            self.lanes
+                .iter()
+                .map(|lane| lane.signer.address().to_string())
+                .collect(),
         );
         SupportedResponse {
             kinds: vec![SupportedKind {
                 x402_version: 2,
                 scheme: "exact".to_string(),
-                network,
+                network: self.network.to_string(),
             }],
             extensions: vec![],
             signers,
@@ -788,7 +1142,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         match facilitator.validate(&request).await {
             Err(X402Error::UnsupportedNetwork { network }) => {
@@ -820,7 +1175,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         match facilitator.validate(&request).await {
             Err(X402Error::InvalidPaymentPayload { reason }) => {
@@ -853,7 +1209,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         let result = facilitator.validate(&request).await;
         assert!(
@@ -881,7 +1238,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         let result = facilitator.settle(&request).await;
         match result {
@@ -913,7 +1271,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         match facilitator.validate(&request).await {
             Err(X402Error::RpcFailed { reason }) => {
@@ -943,7 +1302,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         match facilitator.settle(&request).await {
             Err(X402Error::SettlementFailed { reason }) => {
@@ -977,7 +1337,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         let response = facilitator
             .settle(&request)
@@ -1072,7 +1433,8 @@ mod tests {
             &facilitator_signer,
             NETWORK.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         let response = facilitator.supported();
 
@@ -1124,7 +1486,8 @@ mod tests {
             &facilitator_signer,
             PUBNET.to_string(),
             FacilitatorConfig::default(),
-        );
+        )
+        .expect("supported network");
 
         let response = facilitator.supported();
 
@@ -1161,5 +1524,281 @@ mod tests {
             MIN_INCLUSION_BUFFER_STROOPS, 100,
             "the spec's minimum inclusion buffer is 100 stroops"
         );
+    }
+
+    fn submitted_sequences(rpc: &MockRpc) -> Vec<i64> {
+        rpc.submitted_transactions()
+            .iter()
+            .map(|xdr| {
+                let envelope = TransactionEnvelope::from_xdr_base64(xdr, Limits::none())
+                    .expect("decode the submitted envelope");
+                let TransactionEnvelope::Tx(v1) = envelope else {
+                    panic!("expected a v1 envelope");
+                };
+                v1.tx.seq_num.0
+            })
+            .collect()
+    }
+
+    /// Everything a settlement test needs; `facilitator()` borrows from it.
+    struct Fixture {
+        rpc: MockRpc,
+        rpc_client: stellar_rpc_client::Client,
+        signer: TestSigner,
+        payer: TestSigner,
+        params: ChargeParams,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let payer = TestSigner::from_seed([0x33; 32]);
+            let params = charge_params(&payer.address());
+            let rpc =
+                MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events_for(&params)).await;
+            Self {
+                rpc_client: stellar_rpc_client::Client::new(&rpc.url).expect("rpc client"),
+                rpc,
+                signer: TestSigner::from_seed([0x22; 32]),
+                payer,
+                params,
+            }
+        }
+
+        /// A new payment, with its own random nonce.
+        fn request(&self) -> SettleRequest {
+            request_for(&self.params, &self.payer)
+        }
+
+        fn facilitator(&self) -> Facilitator<'_> {
+            Facilitator::new(
+                &self.rpc_client,
+                &self.signer,
+                NETWORK.to_string(),
+                FacilitatorConfig::default(),
+            )
+            .expect("supported network")
+        }
+    }
+
+    /// Issue #401: an unknown network must fail construction, never fall back.
+    #[test]
+    fn construction_rejects_an_unknown_passphrase() {
+        let rpc_client = stellar_rpc_client::Client::new("http://127.0.0.1:1").expect("rpc client");
+        let signer = TestSigner::from_seed([0x22; 32]);
+        let result = Facilitator::new(
+            &rpc_client,
+            &signer,
+            "Some Private Network".to_string(),
+            FacilitatorConfig::default(),
+        );
+        assert!(matches!(
+            result.err(),
+            Some(X402Error::UnsupportedNetwork { network }) if network == "Some Private Network"
+        ));
+    }
+
+    /// Issue #400: neither side of the request may say fees are unsponsored.
+    #[tokio::test]
+    async fn rejects_unsponsored_terms_before_any_rpc_call() {
+        let fx = Fixture::new().await;
+        let facilitator = fx.facilitator();
+        for (required, accepted) in [(false, false), (false, true), (true, false)] {
+            let mut request = fx.request();
+            request.payment_requirements.extra.are_fees_sponsored = required;
+            request.payment_payload.accepted.extra.are_fees_sponsored = accepted;
+            assert!(!facilitator.verify(&request).await.expect("verify").is_valid);
+            let settled = facilitator.settle(&request).await.expect("settle");
+            assert!(!settled.success);
+            assert!(settled.error_reason.unwrap().contains("areFeesSponsored"));
+        }
+        assert!(fx.rpc.methods().is_empty());
+        assert!(
+            facilitator
+                .verify(&fx.request())
+                .await
+                .expect("verify")
+                .is_valid
+        );
+    }
+
+    /// Issue #402: a retry after settlement returns the original outcome.
+    #[tokio::test]
+    async fn repeated_settles_submit_once_and_return_the_original_outcome() {
+        let fx = Fixture::new().await;
+        let facilitator = fx.facilitator();
+        let request = fx.request();
+        let first = facilitator.settle(&request).await.expect("settle");
+        assert!(first.success);
+        // Once settled the nonce is spent, so a repeat must not depend on
+        // simulation succeeding.
+        fx.rpc.fail_method("simulateTransaction");
+        for _ in 0..4 {
+            let repeat = facilitator.settle(&request).await.expect("settle");
+            assert!(repeat.success);
+            assert_eq!(repeat.transaction, first.transaction);
+        }
+        assert_eq!(fx.rpc.submitted_transactions().len(), 1);
+    }
+
+    /// Issue #402: concurrent duplicates share the in-flight result.
+    #[tokio::test]
+    async fn concurrent_duplicate_settles_submit_once() {
+        let fx = Fixture::new().await;
+        let facilitator = fx.facilitator();
+        let request = fx.request();
+        let (a, b, c, d) = tokio::join!(
+            facilitator.settle(&request),
+            facilitator.settle(&request),
+            facilitator.settle(&request),
+            facilitator.settle(&request),
+        );
+        let hashes: Vec<_> = [a, b, c, d]
+            .into_iter()
+            .map(|r| {
+                let r = r.expect("settle");
+                assert!(r.success);
+                r.transaction
+            })
+            .collect();
+        assert!(hashes.iter().all(|h| *h == hashes[0]));
+        assert_eq!(fx.rpc.submitted_transactions().len(), 1);
+    }
+
+    /// A settled nonce must not vouch for a request with other terms.
+    #[tokio::test]
+    async fn a_settled_nonce_does_not_cover_different_requirements() {
+        let fx = Fixture::new().await;
+        let facilitator = fx.facilitator();
+        let mut request = fx.request();
+        assert!(facilitator.settle(&request).await.expect("settle").success);
+        request.payment_requirements.amount = (AMOUNT * 100).to_string();
+        let forged = facilitator.settle(&request).await.expect("settle");
+        assert!(!forged.success);
+        assert!(forged.error_reason.unwrap().contains("different payment"));
+    }
+
+    /// An on-chain failure costs a fee too, so it must not be resubmitted.
+    #[tokio::test]
+    async fn an_on_chain_failure_is_recorded_and_not_resubmitted() {
+        let fx = Fixture::new().await;
+        fx.rpc.set_transaction_status("FAILED");
+        let facilitator = fx.facilitator();
+        let request = fx.request();
+        for _ in 0..2 {
+            let response = facilitator.settle(&request).await.expect("settle");
+            assert!(!response.success);
+            assert_eq!(response.error_reason.as_deref(), Some("FAILED"));
+            assert!(!response.transaction.is_empty());
+        }
+        assert_eq!(fx.rpc.submitted_transactions().len(), 1);
+    }
+
+    /// If the caller goes away after broadcast, a retry must pick up the
+    /// submitted transaction rather than pay for a second one.
+    #[tokio::test]
+    async fn a_retry_after_cancellation_resolves_the_submitted_transaction() {
+        let fx = Fixture::new().await;
+        fx.rpc.set_transaction_status("NOT_FOUND");
+        let facilitator = fx.facilitator();
+        let request = fx.request();
+        tokio::select! {
+            r = facilitator.settle(&request) => panic!("must still be polling, got {r:?}"),
+            () = async {
+                while !fx.rpc.methods().iter().any(|m| m == "getTransaction") {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        fx.rpc.set_transaction_status("SUCCESS");
+        assert!(facilitator.settle(&request).await.expect("settle").success);
+        assert_eq!(fx.rpc.submitted_transactions().len(), 1);
+    }
+
+    /// A refusal before broadcast leaves the payment free to be retried.
+    #[tokio::test]
+    async fn a_settle_that_never_submitted_can_be_retried() {
+        let fx = Fixture::new().await;
+        let mut facilitator = fx.facilitator();
+        let request = fx.request();
+        facilitator.config.max_transaction_fee_stroops = 1;
+        assert!(matches!(
+            facilitator.settle(&request).await,
+            Err(X402Error::FeeExceedsCeiling { .. })
+        ));
+        facilitator.config.max_transaction_fee_stroops = 50_000;
+        assert!(facilitator.settle(&request).await.expect("settle").success);
+    }
+
+    /// Issue #403: the mock ledger never advances its sequence number, so
+    /// distinct values can only come from the local counter.
+    #[tokio::test]
+    async fn concurrent_settles_use_distinct_sequence_numbers() {
+        let fx = Fixture::new().await;
+        let facilitator = fx.facilitator();
+        let requests: [_; 4] = std::array::from_fn(|_| fx.request());
+        let (a, b, c, d) = tokio::join!(
+            facilitator.settle(&requests[0]),
+            facilitator.settle(&requests[1]),
+            facilitator.settle(&requests[2]),
+            facilitator.settle(&requests[3]),
+        );
+        for response in [a, b, c, d] {
+            assert!(response.expect("settle").success);
+        }
+        let mut sequences = submitted_sequences(&fx.rpc);
+        sequences.sort_unstable();
+        let first = ACCOUNT_SEQ_NUM + 1;
+        assert_eq!(sequences, (first..first + 4).collect::<Vec<_>>());
+    }
+
+    /// Issue #403: a counter that is wrong, here because the account was used
+    /// elsewhere, is replaced by the ledger's value and the settle succeeds.
+    #[tokio::test]
+    async fn a_bad_sequence_error_resyncs_from_the_ledger() {
+        let fx = Fixture::new().await;
+        let facilitator = fx.facilitator();
+        for step in 0..3 {
+            if step == 1 {
+                fx.rpc.set_account_seq_num(100);
+                fx.rpc.reject_sequence(1);
+            }
+            let response = facilitator.settle(&fx.request()).await.expect("settle");
+            assert!(response.success);
+        }
+        assert_eq!(submitted_sequences(&fx.rpc), vec![8, 9, 101, 102]);
+    }
+
+    /// Issue #403: channel accounts settle side by side and are covered by
+    /// the same safety checks and `/supported` listing as the main account.
+    #[tokio::test]
+    async fn channel_accounts_settle_in_parallel() {
+        let fx = Fixture::new().await;
+        let channel = TestSigner::from_seed([0x44; 32]);
+        let facilitator = fx
+            .facilitator()
+            .with_channel_accounts([&channel as &dyn Signer, &fx.signer]);
+        assert_eq!(facilitator.supported().signers["stellar:*"].len(), 2);
+
+        let (held, _guard) = facilitator.acquire_lane().await;
+        let response = facilitator.settle(&fx.request()).await.expect("settle");
+        assert!(response.success, "a busy account must not block the other");
+        let submitted = TransactionEnvelope::from_xdr_base64(
+            &fx.rpc.submitted_transactions()[0],
+            Limits::none(),
+        )
+        .expect("decode");
+        let TransactionEnvelope::Tx(v1) = submitted else {
+            panic!("expected a v1 envelope");
+        };
+        assert!(!tx_source_matches(
+            &v1.tx.source_account,
+            &held.signer.address()
+        ));
+
+        let from_channel = request_for(&charge_params(&channel.address()), &channel);
+        assert!(matches!(
+            facilitator.validate(&from_channel).await,
+            Err(X402Error::FacilitatorAddressConflict)
+        ));
     }
 }

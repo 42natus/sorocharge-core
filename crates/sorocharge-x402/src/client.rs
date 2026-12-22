@@ -86,12 +86,20 @@ impl X402Client {
         payer: sorocharge_signer::Address,
     ) -> Result<(PaymentRequirements, ChargeParams), X402Error> {
         let network = caip2_for_passphrase(network_passphrase)?;
-        let requirements = payment_required
+        let mut payable = payment_required
             .accepts
             .iter()
-            .find(|r| r.scheme == "exact" && r.network == network)
+            .filter(|r| r.scheme == "exact" && r.network == network)
+            .peekable();
+        if payable.peek().is_none() {
+            return Err(X402Error::NoAcceptablePaymentRequirements);
+        }
+        // The envelope this client builds has no usable source, sequence or
+        // fee, so it is only valid when the facilitator sponsors them.
+        let requirements = payable
+            .find(|r| r.extra.are_fees_sponsored)
             .cloned()
-            .ok_or(X402Error::NoAcceptablePaymentRequirements)?;
+            .ok_or(X402Error::UnsponsoredFeesUnsupported)?;
 
         let asset_contract =
             requirements
@@ -309,6 +317,37 @@ mod tests {
             }],
             extensions: serde_json::Map::new(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refuses_to_sign_when_only_unsponsored_terms_are_offered() {
+        let mut terms = payment_required("stellar:testnet");
+        terms.accepts[0].extra.are_fees_sponsored = false;
+        let resource = MockResource::spawn(terms).await;
+        let client = X402Client::new(Duration::from_secs(5)).expect("client");
+        let signer = TestSigner::from_seed([0x55; 32]);
+
+        let result = client
+            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .await;
+        assert!(
+            matches!(result, Err(X402Error::UnsponsoredFeesUnsupported)),
+            "got {result:?}"
+        );
+        assert_eq!(resource.request_count(), 1, "no credential may be sent");
+    }
+
+    #[test]
+    fn prefers_a_sponsored_entry_over_an_earlier_unsponsored_one() {
+        let mut terms = payment_required("stellar:testnet");
+        let mut unsponsored = terms.accepts[0].clone();
+        unsponsored.extra.are_fees_sponsored = false;
+        terms.accepts.insert(0, unsponsored);
+        let payer = TestSigner::from_seed([0x55; 32]).address();
+
+        let (selected, _) = X402Client::select_requirements_and_params(&terms, NETWORK, payer)
+            .expect("the sponsored entry is payable");
+        assert!(selected.extra.are_fees_sponsored);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
