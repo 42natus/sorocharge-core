@@ -50,11 +50,15 @@ let facilitator = Facilitator::with_networks(
 Build one `Facilitator` and share it between requests: it holds the record of settled
 payments and the sequence counter. An instance created per request loses both.
 
-`FacilitatorConfig` has two fields, both stroop amounts: `max_transaction_fee_stroops`
-(default `50_000`) is a safety ceiling on the settlement-time simulation-derived fee — a
-circuit breaker against fee-exhaustion attacks, not a protocol constant, since the spec
-doesn't mandate a specific number. `inclusion_buffer_stroops` (default `100`, the spec's
-required minimum) is added on top of the simulated resource fee.
+`FacilitatorConfig` has two stroop amounts and a timeout:
+`max_transaction_fee_stroops` (default `50_000`) is a safety ceiling on the
+settlement-time simulation-derived fee — a circuit breaker against fee-exhaustion
+attacks, not a protocol constant, since the spec doesn't mandate a specific number.
+`inclusion_buffer_stroops` (default `100`, the spec's required minimum) is added on top
+of the simulated resource fee. `rpc_timeout` (default 30 seconds) bounds each Stellar RPC
+call; a non-submission timeout returns `X402Error::RpcTimeout`, while a polling timeout
+after submission returns `X402Error::SettlementUnknown` because the transaction may still
+land.
 
 ## Verify, then settle
 

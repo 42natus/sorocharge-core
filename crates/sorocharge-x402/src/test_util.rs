@@ -7,13 +7,15 @@
 //! the real transport and header shapes are exercised without changing any
 //! public signature.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -27,7 +29,7 @@ use stellar_xdr::{
     TransactionResultExt, TransactionResultResult, Uint256, VecM, WriteXdr,
 };
 
-use crate::client::{PAYMENT_REQUIRED_HEADER, PAYMENT_SIGNATURE_HEADER};
+use crate::client::{PAYMENT_REQUIRED_HEADER, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER};
 use crate::types::PaymentRequired;
 
 /// A deterministic ed25519 signer whose reported address is derived from its
@@ -69,10 +71,20 @@ pub(crate) struct MockResource {
     pub(crate) state: Arc<MockResourceState>,
 }
 
+/// One request the mock resource server received, recorded before any
+/// response is chosen so both the unpaid probe and the paid retry are visible.
+#[derive(Clone)]
+pub(crate) struct CapturedRequest {
+    pub(crate) method: Method,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Vec<u8>,
+}
+
 pub(crate) struct MockResourceState {
     payment_required: PaymentRequired,
     captured: Mutex<Option<String>>,
-    requests: Mutex<u32>,
+    requests: Mutex<Vec<CapturedRequest>>,
+    payment_response: Mutex<Option<String>>,
 }
 
 impl MockResource {
@@ -80,10 +92,11 @@ impl MockResource {
         let state = Arc::new(MockResourceState {
             payment_required,
             captured: Mutex::new(None),
-            requests: Mutex::new(0),
+            requests: Mutex::new(Vec::new()),
+            payment_response: Mutex::new(None),
         });
         let router = Router::new()
-            .route("/resource", get(handle_resource))
+            .route("/resource", any(handle_resource))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -110,20 +123,57 @@ impl MockResource {
 
     /// How many requests the resource received (1 = only the challenge).
     pub(crate) fn request_count(&self) -> u32 {
-        *self.state.requests.lock().expect("requests lock")
+        u32::try_from(self.state.requests.lock().expect("requests lock").len())
+            .expect("request count fits u32")
+    }
+
+    /// Every request received so far, in order.
+    pub(crate) fn requests(&self) -> Vec<CapturedRequest> {
+        self.state.requests.lock().expect("requests lock").clone()
+    }
+
+    /// Makes the paid 200 response carry this `PAYMENT-RESPONSE` header value.
+    pub(crate) fn set_payment_response_header(&self, value: impl Into<String>) {
+        *self
+            .state
+            .payment_response
+            .lock()
+            .expect("payment response lock") = Some(value.into());
     }
 }
 
 async fn handle_resource(
     State(state): State<Arc<MockResourceState>>,
+    method: Method,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Response {
-    *state.requests.lock().expect("requests lock") += 1;
+    state
+        .requests
+        .lock()
+        .expect("requests lock")
+        .push(CapturedRequest {
+            method,
+            headers: headers.clone(),
+            body: body.to_vec(),
+        });
 
     if let Some(signature) = headers.get(PAYMENT_SIGNATURE_HEADER) {
         *state.captured.lock().expect("captured lock") =
             Some(signature.to_str().expect("header is ASCII").to_string());
-        return (StatusCode::OK, "paid resource body\n").into_response();
+        let mut response = (StatusCode::OK, "paid resource body\n").into_response();
+        if let Some(value) = state
+            .payment_response
+            .lock()
+            .expect("payment response lock")
+            .clone()
+        {
+            response.headers_mut().insert(
+                PAYMENT_RESPONSE_HEADER,
+                HeaderValue::from_str(&value).expect("settlement header value is ASCII"),
+            );
+        }
+        return response;
     }
 
     let encoded = BASE64
@@ -161,6 +211,7 @@ pub(crate) struct MockRpcState {
     methods: Mutex<Vec<String>>,
     submitted: Mutex<Vec<String>>,
     failing_method: Mutex<Option<String>>,
+    hang_after: Mutex<HashMap<String, usize>>,
 }
 
 impl MockRpc {
@@ -183,6 +234,7 @@ impl MockRpc {
             methods: Mutex::new(Vec::new()),
             submitted: Mutex::new(Vec::new()),
             failing_method: Mutex::new(None),
+            hang_after: Mutex::new(HashMap::new()),
         });
         let router = Router::new()
             .route("/", post(handle_rpc))
@@ -225,6 +277,23 @@ impl MockRpc {
         *self.state.failing_method.lock().expect("failing lock") = Some(method.to_string());
     }
 
+    /// Makes every call to `method` hang, so the caller's RPC timeout can be
+    /// observed without the mock ever answering.
+    pub(crate) fn hang_method(&self, method: &str) {
+        self.hang_method_after(method, 0);
+    }
+
+    /// Lets `allowed_calls` calls to `method` answer normally, then hangs
+    /// every later call. Used to reach the settle-time simulation after the
+    /// validation-time simulation has already succeeded.
+    pub(crate) fn hang_method_after(&self, method: &str, allowed_calls: usize) {
+        self.state
+            .hang_after
+            .lock()
+            .expect("hang lock")
+            .insert(method.to_string(), allowed_calls);
+    }
+
     /// The JSON-RPC methods the facilitator called, in order.
     pub(crate) fn methods(&self) -> Vec<String> {
         self.state.methods.lock().expect("methods lock").clone()
@@ -252,6 +321,21 @@ async fn handle_rpc(
         .lock()
         .expect("methods lock")
         .push(method.clone());
+
+    let should_hang = {
+        let mut hang = state.hang_after.lock().expect("hang lock");
+        match hang.get_mut(&method) {
+            Some(remaining) if *remaining == 0 => true,
+            Some(remaining) => {
+                *remaining -= 1;
+                false
+            }
+            None => false,
+        }
+    };
+    if should_hang {
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+    }
 
     let failing = state
         .failing_method
