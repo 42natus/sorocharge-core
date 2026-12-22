@@ -1,6 +1,6 @@
 use core::fmt;
 
-use sorocharge_signer::SorochargeError;
+use sorocharge_signer::{PolicyViolation, SorochargeError};
 
 /// Every failure `sorocharge-x402` can produce, on either the client or the
 /// facilitator side. Each variant names one specific, actionable failure —
@@ -261,6 +261,16 @@ pub enum X402Error {
     /// [`Facilitator::with_networks`](crate::Facilitator::with_networks) was
     /// given no networks. A facilitator must serve at least one.
     NoNetworksConfigured,
+    /// The terms the client was about to pay broke its
+    /// [`SpendingPolicy`](sorocharge_signer::SpendingPolicy): an asset it does
+    /// not allow, an amount above that asset's maximum per payment, or a
+    /// recipient it does not allow. The inner [`PolicyViolation`] says which.
+    ///
+    /// Checked before anything is built or signed, for terms from a `402` and
+    /// for caller-supplied cached terms alike, so nothing has been sent.
+    /// Under the default policy every payment is refused this way until the
+    /// caller allows assets with `X402Client::with_spending_policy`.
+    SpendingPolicyViolation(PolicyViolation),
 }
 
 impl fmt::Display for X402Error {
@@ -355,11 +365,20 @@ impl fmt::Display for X402Error {
                     "a facilitator must be configured with at least one network"
                 )
             }
+            Self::SpendingPolicyViolation(violation) => {
+                write!(f, "payment refused before signing: {violation}")
+            }
         }
     }
 }
 
 impl std::error::Error for X402Error {}
+
+impl From<PolicyViolation> for X402Error {
+    fn from(violation: PolicyViolation) -> Self {
+        Self::SpendingPolicyViolation(violation)
+    }
+}
 
 impl From<SorochargeError> for X402Error {
     fn from(e: SorochargeError) -> Self {
