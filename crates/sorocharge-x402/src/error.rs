@@ -10,9 +10,8 @@ use sorocharge_signer::SorochargeError;
 pub enum X402Error {
     /// An HTTP request to the resource server was attempted and failed at
     /// the transport level (connection, TLS, timeout) — no HTTP response
-    /// was received. Returned for the initial unpaid request (after its
-    /// bounded retries are exhausted when it is a plain `GET`) and for the
-    /// payment-bearing retry.
+    /// was received. Returned for the initial unpaid `GET` (after its
+    /// bounded retries are exhausted) and for the payment-bearing retry.
     ///
     /// A failure on the payment-bearing retry means the signed credential
     /// may already have reached the server; see
@@ -219,16 +218,15 @@ pub enum X402Error {
     /// Verification succeeded but on-chain settlement failed.
     ///
     /// Audited: the only return site is `settle` in `facilitator.rs`, when
-    /// `send_transaction_polling` (submission via `sendTransaction`, then
-    /// polling `getTransaction`) returns an error after every verification
-    /// check has passed. This matches the description; no mismatch found.
+    /// `sendTransaction` or polling `getTransaction` returns an error after
+    /// every verification check has passed, or when a duplicate call gives up
+    /// waiting for the original. The transaction may still land: repeating
+    /// `settle` with the same request looks it up without submitting again.
     /// A transaction that is submitted but ends in a status other than
     /// `SUCCESS` does not return this variant: `settle` returns `Ok` with a
     /// `SettlementResponse` whose `success` is `false` and whose
     /// `error_reason` carries that status, per the x402 `/settle` response
-    /// shape. A timeout while submitting or polling returns
-    /// [`X402Error::SettlementUnknown`] instead, since the payment may have
-    /// been submitted.
+    /// shape.
     SettlementFailed { reason: String },
     /// The transaction was submitted (or may have been submitted) but the
     /// facilitator timed out waiting for `sendTransaction` / confirmation.
@@ -238,6 +236,19 @@ pub enum X402Error {
     /// still settle on-chain. Callers must not blindly re-sign and resend;
     /// reconcile the transaction before retrying.
     SettlementUnknown { reason: String },
+    /// `extra.areFeesSponsored` was `false`. The `exact` scheme on Stellar
+    /// defines only the facilitator-sponsored flow, so there is no transaction
+    /// shape either side could use without contradicting the flag.
+    ///
+    /// Returned by the client when every `accepts[]` entry it could otherwise
+    /// pay is unsponsored (nothing has been signed), and by the facilitator's
+    /// request validation when either the payment requirements or the payload's
+    /// `accepted` terms are.
+    UnsponsoredFeesUnsupported,
+    /// The [`SettlementStore`](crate::SettlementStore) could not be read or
+    /// written, or held an invalid record. Nothing is submitted without a
+    /// recorded claim, so a payment not yet broadcast stays that way.
+    SettlementStoreFailed { reason: String },
 }
 
 impl fmt::Display for X402Error {
@@ -308,7 +319,15 @@ impl fmt::Display for X402Error {
             ),
             Self::SettlementFailed { reason } => write!(f, "settlement failed: {reason}"),
             Self::SettlementUnknown { reason } => {
-                write!(f, "settlement status is unknown: {reason}")
+                write!(f, "settlement outcome unknown: {reason}")
+            }
+            Self::UnsponsoredFeesUnsupported => write!(
+                f,
+                "extra.areFeesSponsored is false, but the exact scheme on Stellar only defines \
+                 facilitator-sponsored fees"
+            ),
+            Self::SettlementStoreFailed { reason } => {
+                write!(f, "settlement store failed: {reason}")
             }
         }
     }

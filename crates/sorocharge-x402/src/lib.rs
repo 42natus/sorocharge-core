@@ -4,6 +4,7 @@ mod client;
 mod error;
 mod facilitator;
 mod network;
+mod settlement;
 mod tx;
 mod types;
 
@@ -16,6 +17,9 @@ pub use client::{
 };
 pub use error::X402Error;
 pub use facilitator::{Facilitator, FacilitatorConfig, DEFAULT_RPC_TIMEOUT};
+pub use settlement::{
+    InMemorySettlementStore, SettlementKey, SettlementRecord, SettlementState, SettlementStore,
+};
 pub use types::{
     PaymentPayload, PaymentRequired, PaymentRequirements, ResourceInfo, SettleRequest,
     SettlementResponse, StellarExtra, StellarPayload, SupportedKind, SupportedResponse,

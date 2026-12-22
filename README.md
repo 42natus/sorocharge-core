@@ -127,7 +127,7 @@ let facilitator = Facilitator::new(
     &facilitator_signer,                              // the fee-sponsoring key
     "Test SDF Network ; September 2015".to_string(),
     FacilitatorConfig::default(),
-);
+)?;
 
 let verify_response = facilitator.verify(&verify_request).await?;
 if verify_response.is_valid {
