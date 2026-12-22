@@ -59,42 +59,32 @@ fn split_respecting_quotes(s: &str, sep: char) -> Vec<&str> {
 /// pair and turn `\"` into `"` and `\\` into `\`.
 fn unquote(value: &str) -> String {
     let value = value.trim();
-    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        let mut result = String::with_capacity(value.len() - 2);
-        let chars: Vec<char> = value[1..value.len() - 1].chars().collect();
-        let n = chars.len();
-        let mut i = 0;
-
-        while i < n {
-            let c = chars[i];
-            if c == '\\' && i + 1 < n {
-                let next = chars[i + 1];
-                match next {
-                    '"' => {
-                        result.push('"');
-                        i += 2;
-                    }
-                    '\\' => {
-                        result.push('\\');
-                        i += 2;
-                    }
-                    _ => {
-                        // Keep the backslash and the following character as-is;
-                        // this handles edge cases gracefully.
-                        result.push('\\');
-                        result.push(next);
-                        i += 2;
-                    }
-                }
-            } else {
-                result.push(c);
-                i += 1;
-            }
+    // `strip_prefix` then `strip_suffix` needs two distinct quote characters,
+    // so a lone `"` is left as-is, as before.
+    let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return value.to_string();
+    };
+    let mut result = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            result.push(c);
+            continue;
         }
-        result
-    } else {
-        value.to_string()
+        match chars.next() {
+            Some('"') => result.push('"'),
+            Some('\\') => result.push('\\'),
+            // Keep the backslash and the following character as-is; this
+            // handles edge cases gracefully.
+            Some(next) => {
+                result.push('\\');
+                result.push(next);
+            }
+            // A trailing lone backslash is kept.
+            None => result.push('\\'),
+        }
     }
+    result
 }
 
 /// Parses a `WWW-Authenticate` (or credential) header's `Payment
