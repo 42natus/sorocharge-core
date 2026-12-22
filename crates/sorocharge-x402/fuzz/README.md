@@ -44,8 +44,8 @@ and `/settle` endpoints accept, then runs the offline checks of
 envelope decoding, facilitator-address rules) through the `fuzzing`-gated
 `sorocharge_x402::fuzzing::fuzz_verify_request_json`. The RPC-dependent half is
 never reached and the RPC client points at a closed local port, so the target
-runs offline. The corpus seed `corpus/verify_request_json/valid_verify_request.json`
-is a real signed request from this crate's tests.
+runs offline. The corpus seed `corpus/verify_request_json/reference_verify_request.json` is the
+reference-generated `VerifyRequest` from `tests/golden_vectors/fixtures`.
 
 ```sh
 cd crates/sorocharge-x402/fuzz

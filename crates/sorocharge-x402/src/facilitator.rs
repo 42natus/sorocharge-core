@@ -1429,13 +1429,6 @@ mod tests {
         let params = charge_params(&payer.address());
         let request = request_for(&params, &payer);
         let json = serde_json::to_vec(&request).expect("serialize request");
-        if let Some(dir) = std::env::var_os("WRITE_FUZZ_SEED") {
-            std::fs::write(
-                std::path::Path::new(&dir).join("valid_verify_request.json"),
-                &json,
-            )
-            .expect("write seed");
-        }
         assert!(crate::fuzzing::fuzz_verify_request_json(&json));
 
         assert!(!crate::fuzzing::fuzz_verify_request_json(b""));
