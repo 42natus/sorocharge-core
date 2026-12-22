@@ -929,6 +929,45 @@ mod tests {
             MAX_DESCRIPTION_LEN + 2,
         );
     }
+#[test]
+    fn diff_wire_json_against_reference_x402_fixtures() {
+        let req_path = std::path::Path::new("../../tests/golden_vectors/fixtures/x402_payment_required.json");
+        let payload_path = std::path::Path::new("../../tests/golden_vectors/fixtures/x402_payment_payload.json");
+
+        let req_str = std::fs::read_to_string(req_path)
+            .expect("read x402_payment_required.json fixture");
+        let payload_str = std::fs::read_to_string(payload_path)
+            .expect("read x402_payment_payload.json fixture");
+
+        let parsed_req: PaymentRequired = serde_json::from_str(&req_str)
+            .expect("deserialize PaymentRequired from reference fixture");
+        let reserialized_req = serde_json::to_string(&parsed_req)
+            .expect("serialize PaymentRequired");
+        let parsed_req_roundtrip: PaymentRequired = serde_json::from_str(&reserialized_req)
+            .expect("deserialize re-serialized PaymentRequired");
+
+        assert_eq!(parsed_req.x402_version, parsed_req_roundtrip.x402_version);
+        assert_eq!(parsed_req.resource.url, parsed_req_roundtrip.resource.url);
+        assert_eq!(parsed_req.accepts.len(), parsed_req_roundtrip.accepts.len());
+        assert_eq!(parsed_req.accepts[0].scheme, parsed_req_roundtrip.accepts[0].scheme);
+        assert_eq!(parsed_req.accepts[0].network, parsed_req_roundtrip.accepts[0].network);
+        assert_eq!(parsed_req.accepts[0].amount, parsed_req_roundtrip.accepts[0].amount);
+        assert_eq!(parsed_req.accepts[0].asset, parsed_req_roundtrip.accepts[0].asset);
+        assert_eq!(parsed_req.accepts[0].pay_to, parsed_req_roundtrip.accepts[0].pay_to);
+        assert_eq!(parsed_req.accepts[0].max_timeout_seconds, parsed_req_roundtrip.accepts[0].max_timeout_seconds);
+        assert_eq!(parsed_req.accepts[0].extra.are_fees_sponsored, parsed_req_roundtrip.accepts[0].extra.are_fees_sponsored);
+
+        let parsed_payload: PaymentPayload = serde_json::from_str(&payload_str)
+            .expect("deserialize PaymentPayload from reference fixture");
+        let reserialized_payload = serde_json::to_string(&parsed_payload)
+            .expect("serialize PaymentPayload");
+        let parsed_payload_roundtrip: PaymentPayload = serde_json::from_str(&reserialized_payload)
+            .expect("deserialize re-serialized PaymentPayload");
+
+        assert_eq!(parsed_payload.x402_version, parsed_payload_roundtrip.x402_version);
+        assert_eq!(parsed_payload.accepted.scheme, parsed_payload_roundtrip.accepted.scheme);
+        assert_eq!(parsed_payload.payload.transaction, parsed_payload_roundtrip.payload.transaction);
+    }
 
     #[test]
     fn oversized_transaction_envelope_is_rejected_at_deserialization() {

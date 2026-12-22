@@ -35,3 +35,7 @@ The target reaches the parser through the `fuzzing`-gated
 `sorocharge_x402::fuzzing::parse_payment_transaction` re-export. The parser
 lives in the crate-private `tx` module, so that re-export is the only way
 out-of-crate code (such as this harness) can reach it.
+
+## VerifyRequest Target
+
+The `verify_request` fuzz target deserializes arbitrary bytes as `VerifyRequest` JSON and exercises `validate_request_offline` with a standard test network passphrase, testing bounded string validation and pure cryptographic/structural verification offline.

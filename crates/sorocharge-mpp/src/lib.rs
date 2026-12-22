@@ -42,6 +42,7 @@ pub mod fuzzing {
     pub use crate::header::{
         build_www_authenticate_header as build_challenge_header, parse_payment_auth_params,
     };
+    pub use crate::types::decode_credential_and_charge_request;
     pub use crate::tx::{parse_payment_transaction, TransferArgs};
 
     /// Maximum raw XDR bytes accepted by the transaction-envelope decoder.

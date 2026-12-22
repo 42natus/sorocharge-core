@@ -313,6 +313,49 @@ mod issue_regression_tests {
         ));
     }
 
+    #[tokio::test]
+    async fn settle_pull_mode_rejects_unsponsored_transaction_with_max_time_zero() {
+        let rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM).await;
+        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
+        let payer = TestSigner::from_seed([0x55; 32]);
+        let params = charge_params(&payer.address(), CURRENT_LEDGER + 60);
+        let entry = signed_entry(&params, &payer);
+        
+        // Build an unsponsored transaction with timeBounds where max_time.0 == 0
+        let mut tx = build_unsponsored_transaction(&params, &entry).expect("unsponsored tx");
+        tx.cond = Preconditions::Time(stellar_xdr::TimeBounds {
+            min_time: stellar_xdr::TimePoint(0),
+            max_time: stellar_xdr::TimePoint(0),
+        });
+        let envelope = TransactionEnvelope::Tx(stellar_xdr::TransactionV1Envelope {
+            tx,
+            signatures: VecM::default(),
+        });
+        let tx_b64 = base64::engine::general_purpose::STANDARD.encode(envelope.to_xdr(Limits::none()).expect("xdr"));
+
+        let expected = charge_request(false);
+        let mut credential = credential_for(&expected, Payload::Transaction { transaction: tx_b64 });
+        credential.challenge.expires = Some((Utc::now() + ChronoDuration::minutes(5)).to_rfc3339());
+        credential.source = Some(format!("did:pkh:stellar:testnet:{}", payer.address()));
+
+        let server_signer = TestSigner::from_seed([0x22; 32]);
+        let server = MppServer::new(
+            &rpc_client,
+            &server_signer,
+            NETWORK_PASSPHRASE.to_string(),
+            MppServerConfig::default(),
+        );
+
+        let result = server
+            .settle_credential(&credential, &expected, Utc::now(), false)
+            .await;
+
+        assert!(
+            matches!(result, Err(MppError::VerificationFailed { ref reason }) if reason.contains("timeBounds.maxTime must not be zero")),
+            "expected rejection for maxTime == 0, got {result:?}"
+        );
+    }
+
     #[test]
     fn error_response_adds_a_fresh_challenge_only_when_required() {
         let rpc = stellar_rpc_client::Client::new("https://soroban-testnet.stellar.org")
@@ -1390,6 +1433,14 @@ impl<'a> MppServer<'a> {
                 });
             }
         } else if let Preconditions::Time(bounds) = &tx.cond {
+            /// maxTime == 0 means no upper bound in Stellar. We explicitly reject
+            /// 0 as unbounded so that a transaction cannot outlive its challenge
+            /// (issue #426, linking #12).
+            if bounds.max_time.0 == 0 {
+                return Err(MppError::VerificationFailed {
+                    reason: "timeBounds.maxTime must not be zero (unbounded transactions are not permitted)".to_string(),
+                });
+            }
             let max_allowed = expires_at;
             if bounds.max_time.0 > max_allowed {
                 return Err(MppError::VerificationFailed {

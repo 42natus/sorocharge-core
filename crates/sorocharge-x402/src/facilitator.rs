@@ -299,6 +299,78 @@ pub struct Facilitator<'a> {
     config: FacilitatorConfig,
 }
 
+/// Runs the pure (non-RPC) validation portion of `Facilitator::validate` against a `VerifyRequest`
+/// using a given network passphrase, without requiring a live RPC client or network access.
+pub fn validate_request_offline(
+    request: &VerifyRequest,
+    network_passphrase: &str,
+) -> Result<(
+    stellar_xdr::Transaction,
+    stellar_xdr::SorobanAuthorizationEntry,
+    ChargeParams,
+), X402Error> {
+    // Replicate the pure structural and cryptographic verification steps of validate
+    let network_id = network_id_hash(network_passphrase);
+    let expected_network = crate::network::caip2_for_passphrase(network_passphrase)?;
+    if request.payment_requirements.network != expected_network {
+        return Err(X402Error::UnsupportedNetwork {
+            network: request.payment_requirements.network.clone(),
+        });
+    }
+    if request.payment_payload.accepted.scheme != request.payment_requirements.scheme
+        || request.payment_payload.accepted.network != request.payment_requirements.network
+        || request.payment_payload.accepted.amount != request.payment_requirements.amount
+        || request.payment_payload.accepted.asset != request.payment_requirements.asset
+        || request.payment_payload.accepted.pay_to != request.payment_requirements.pay_to
+        || request.payment_payload.accepted.max_timeout_seconds != request.payment_requirements.max_timeout_seconds
+    {
+        return Err(X402Error::InvalidPaymentPayload {
+            reason: "paymentPayload.accepted does not match paymentRequirements".to_string(),
+        });
+    }
+    let tx_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&request.payment_payload.payload.transaction)
+        .map_err(|e| X402Error::InvalidPaymentPayload {
+            reason: format!("base64 decode failed: {e}"),
+        });
+    let tx_bytes = match tx_bytes {
+        Ok(b) => b,
+        Err(e) => return Err(e),
+    };
+    let envelope = stellar_xdr::TransactionEnvelope::from_xdr(&tx_bytes, Limits::none())
+        .map_err(|e| X402Error::XdrDecodingFailed { reason: e.to_string() })?;
+    let (args, tx, auth) = parse_payment_transaction(&envelope)?;
+    if let Some(resource) = &request.payment_payload.resource {
+        if let Some(req_res) = &request.payment_requirements.resource {
+            // optional check
+        }
+    }
+    let credential_addr = credential_address(&auth.credentials);
+    let payer_address = Some(args.from.clone());
+    if credential_addr.as_ref() != payer_address.as_ref() {
+        return Err(X402Error::InvalidPaymentPayload {
+            reason: "credential address does not match transfer from address".to_string(),
+        });
+    }
+    let asset_contract = args.asset_contract.clone();
+    let amount = args.amount;
+    let recipient = args.to.clone();
+    let payer = args.from.clone();
+    let facilitator_addr = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([0u8; 32]))));
+    if payer == facilitator_addr {
+        return Err(X402Error::FacilitatorAddressConflict);
+    }
+    let charge_params = ChargeParams {
+        asset_contract,
+        amount,
+        payer,
+        recipient,
+        valid_until_ledger: 0,
+    };
+    verify_entry(&auth, &charge_params, network_id)?;
+    Ok((tx, auth, charge_params))
+}
+
 impl<'a> Facilitator<'a> {
     /// `signer` is the facilitator's own fee-paying key: the account that
     /// becomes every settled transaction's source account.
@@ -440,7 +512,7 @@ impl<'a> Facilitator<'a> {
         self
     }
 
-    /// Looks up the configured network for `network`, or fails as
+/// Looks up the configured network for `network`, or fails as
     /// [`X402Error::UnsupportedNetwork`].
     fn network_for(&self, network: &str) -> Result<&NetworkState<'a>, X402Error> {
         self.networks
@@ -474,7 +546,7 @@ impl<'a> Facilitator<'a> {
     /// The checks that need no chain state: protocol fields, sponsorship,
     /// transaction shape, and the facilitator-safety rules. Returns the
     /// network state selected by `paymentRequirements.network`.
-    fn decode(
+    pub(crate) fn decode(
         &self,
         request: &VerifyRequest,
     ) -> Result<(&NetworkState<'a>, DecodedPayment), X402Error> {

@@ -74,6 +74,25 @@ fn parse_expires(expires: Option<&str>) -> Result<u64, MppError> {
         Some(s) => parse_rfc3339(s).ok_or_else(|| MppError::InvalidChallenge {
             reason: format!("malformed expires field: expected RFC 3339 timestamp, got: {s}"),
         }),
+}
+}
+
+/// Finds a `Payment` challenge among zero or more `WWW-Authenticate` headers.
+/// Returns the first payment challenge's parsed params so the caller can
+/// report unsupported methods and intents distinctly from a missing challenge.
+pub(crate) fn find_payment_challenge(
+    www_authenticate_headers: &[reqwest::header::HeaderValue],
+) -> Result<BTreeMap<String, String>, MppError> {
+    for header_val in www_authenticate_headers {
+        let header_str = match header_val.to_str() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if !header_str.to_lowercase().starts_with("payment") {
+            continue;
+        }
+        let params = crate::header::parse_payment_auth_params(header_str)?;
+        return Ok(params);
     }
 }
 

@@ -22,6 +22,7 @@ cargo install cargo-fuzz
 cd crates/sorocharge-mpp/fuzz
 cargo fuzz run parse_payment_transaction
 cargo fuzz run parse_payment_transaction -- -max_total_time=60
+cargo fuzz run decode_credential_and_charge_request -- -max_total_time=60
 ```
 
 Run from inside `fuzz/` so its `rust-toolchain.toml` (nightly) is honored even
@@ -40,6 +41,9 @@ produced by this crate's own test suite:
 Both are committed as raw XDR bytes. Add more by building an envelope in a
 test and writing `envelope.to_xdr(Limits::none())` under
 `fuzz/corpus/parse_payment_transaction/`.
+
+`fuzz/corpus/decode_credential_and_charge_request/` is seeded with the credentials
+from existing tests (`CREDENTIAL_JSON` and `HASH_CREDENTIAL_JSON`).
 
 The target reaches the parser through the `fuzzing`-gated
 `sorocharge_mpp::fuzzing::parse_payment_transaction` re-export. The parser

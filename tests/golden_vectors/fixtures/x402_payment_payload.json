@@ -1,0 +1,18 @@
+{
+  "x402Version": 2,
+  "accepted": {
+    "scheme": "exact",
+    "network": "stellar:testnet",
+    "amount": "1000000",
+    "asset": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
+    "payTo": "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7",
+    "maxTimeoutSeconds": 60,
+    "extra": {
+      "areFeesSponsored": true
+    }
+  },
+  "payload": {
+    "transaction": "AAAAAgAAAABriIN4poutFUmHfB6FbFJu8GgXoPPTGQWREqFpPfvO1AAAAAAAAAAAAAAAAAAAAA=="
+  },
+  "extensions": {}
+}
