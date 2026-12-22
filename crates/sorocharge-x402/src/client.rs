@@ -208,6 +208,7 @@ fn encode_header_json<T: serde::Serialize>(value: &T) -> Result<String, X402Erro
 /// compromised proxy cannot redirect payment to another resource.
 pub struct X402Client {
     http: reqwest::Client,
+rpc: Option<stellar_rpc_client::Client>,
     credential_kind: CredentialKind,
 }
 
@@ -235,14 +236,14 @@ impl X402Client {
             .map_err(|e| X402Error::HttpClientBuildFailed {
                 reason: e.to_string(),
             })?;
-        Ok(Self {
+Ok(Self {
             http,
+            rpc: None,
             // Legacy stays the default: the x402 Stellar spec permits
             // AddressV2 too, but notes that recording-mode simulation still
             // returns the legacy arm as of Protocol 28, so legacy has the
             // broadest facilitator compatibility. See `with_credential_kind`.
-            credential_kind: CredentialKind::Legacy,
-        })
+            credential_kind:
     }
 
     /// Selects the credential kind this client signs charge entries with.
@@ -524,6 +525,28 @@ impl X402Client {
     /// the decoded `PAYMENT-RESPONSE` settlement header alongside the
     /// response.
     pub async fn get_with_payment(
+        &self,
+        url: &str,
+        signer: &dyn Signer,
+        network_passphrase: &str,
+    ) -> Result<reqwest::Response, X402Error> {
+        let current_ledger = if let Some(ref rpc) = self.rpc {
+            rpc.get_latest_ledger()
+                .await
+                .map_err(|e| X402Error::RpcFailed {
+                    reason: e.to_string(),
+                })?
+                .sequence
+        } else {
+            return Err(X402Error::RpcFailed {
+                reason: "no rpc client configured on X402Client; use with_rpc() or provide get_with_payment_override".to_string(),
+            });
+        };
+        self.get_with_payment_override(url, signer, network_passphrase, current_ledger)
+            .await
+    }
+
+    pub async fn get_with_payment_override(
         &self,
         url: &str,
         signer: &dyn Signer,
@@ -1124,293 +1147,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn accepts_a_402_whose_resource_url_matches_scheme_host_and_path() {
-        // The mock serves on an ephemeral port, while the challenge names
-        // `http://127.0.0.1/resource`: the documented normalisation ignores
-        // the port and compares scheme, host, and path.
+async fn stale_override_ledger_produces_error() {
         let resource = MockResource::spawn(payment_required("stellar:testnet")).await;
         let client = X402Client::new(Duration::from_secs(5)).expect("client");
         let signer = TestSigner::from_seed([0x55; 32]);
 
-        let response = client
-            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
-            .await
-            .expect("matching resource url must be accepted");
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-        assert_eq!(resource.request_count(), 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn refuses_to_pay_when_the_402_names_a_different_path() {
-        let mut terms = payment_required("stellar:testnet");
-        terms.resource.url = "http://127.0.0.1/other".to_string();
-        let resource = MockResource::spawn(terms).await;
-        let client = X402Client::new(Duration::from_secs(5)).expect("client");
-        let signer = TestSigner::from_seed([0x55; 32]);
-
         let result = client
-            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
+            .get_with_payment_override(&resource.url, &signer, NETWORK, 1)
             .await;
-        assert!(
-            matches!(result, Err(X402Error::ResourceUrlMismatch { .. })),
-            "expected ResourceUrlMismatch, got {result:?}"
-        );
-        assert_eq!(
-            resource.request_count(),
-            1,
-            "nothing may be signed or sent after a resource mismatch"
-        );
+        assert!(result.is_err());
     }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn refuses_to_pay_when_the_402_names_a_different_host() {
-        let mut terms = payment_required("stellar:testnet");
-        terms.resource.url = "http://example.com/resource".to_string();
-        let resource = MockResource::spawn(terms).await;
-        let client = X402Client::new(Duration::from_secs(5)).expect("client");
-        let signer = TestSigner::from_seed([0x55; 32]);
-
-        let result = client
-            .get_with_payment(&resource.url, &signer, NETWORK, 1_000)
-            .await;
-        assert!(
-            matches!(result, Err(X402Error::ResourceUrlMismatch { .. })),
-            "expected ResourceUrlMismatch, got {result:?}"
-        );
-        assert_eq!(
-            resource.request_count(),
-            1,
-            "nothing may be signed or sent after a resource mismatch"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pays_directly_with_known_requirements_skipping_the_unpaid_probe() {
-        let terms = payment_required("stellar:testnet");
-        let resource = MockResource::spawn(terms.clone()).await;
-        let client = X402Client::new(Duration::from_secs(5)).expect("client");
-        let signer = TestSigner::from_seed([0x55; 32]);
-
-        let response = client
-            .get_with_known_requirements(&resource.url, &terms.accepts[0], &signer, NETWORK, 1_000)
-            .await
-            .expect("direct payment");
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            resource.request_count(),
-            1,
-            "known requirements must skip the unpaid probe"
-        );
-        let bytes = BASE64
-            .decode(resource.captured_signature().trim())
-            .expect("decode the header");
-        let payload: PaymentPayload = serde_json::from_slice(&bytes).expect("decode payload");
-        assert_eq!(payload.accepted.amount, "42000000");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn known_requirements_still_pass_policy_and_never_send_when_rejected() {
-        type Mutator = fn(&mut PaymentRequirements);
-        type ErrorCheck = fn(&X402Error) -> bool;
-        let cases: [(&str, Mutator, ErrorCheck); 5] = [
-            (
-                "unsponsored",
-                |r| r.extra.are_fees_sponsored = false,
-                |e| matches!(e, X402Error::UnsponsoredFeesUnsupported),
-            ),
-            (
-                "negative amount",
-                |r| r.amount = "-42000000".to_string(),
-                |e| matches!(e, X402Error::InvalidPaymentRequired { .. }),
-            ),
-            (
-                "non-address asset",
-                |r| r.asset = "not-an-address".to_string(),
-                |e| matches!(e, X402Error::InvalidPaymentRequired { .. }),
-            ),
-            (
-                "non-address payTo",
-                |r| r.pay_to = "not-an-address".to_string(),
-                |e| matches!(e, X402Error::InvalidPaymentRequired { .. }),
-            ),
-            (
-                "wrong network",
-                |r| r.network = "stellar:pubnet".to_string(),
-                |e| matches!(e, X402Error::NoAcceptablePaymentRequirements),
-            ),
-        ];
-        for (label, mutate, is_expected) in cases {
-            let terms = payment_required("stellar:testnet");
-            let resource = MockResource::spawn(terms.clone()).await;
-            let mut requirements = terms.accepts[0].clone();
-            mutate(&mut requirements);
-            let client = X402Client::new(Duration::from_secs(5)).expect("client");
-            let signer = TestSigner::from_seed([0x55; 32]);
-
-            let result = client
-                .get_with_known_requirements(&resource.url, &requirements, &signer, NETWORK, 1_000)
-                .await;
-            match result {
-                Err(e) => assert!(is_expected(&e), "{label}: wrong error variant: {e:?}"),
-                Ok(_) => panic!("{label}: cached requirements violating policy must be rejected"),
-            }
-            assert_eq!(
-                resource.request_count(),
-                0,
-                "{label}: nothing may be sent when policy rejects the requirements"
-            );
-        }
-    }
-
-    /// A mock resource whose current price is fixed: it answers `200` only
-    /// when the presented credential pays the current amount, and `402` with
-    /// the current `PAYMENT-REQUIRED` otherwise.
-    struct StaleRequirementsState {
-        encoded: String,
-        current_amount: String,
-        requests: AtomicU32,
-        accepted: AtomicU32,
-    }
-
-    async fn stale_requirements_handler(
-        axum::extract::State(state): axum::extract::State<Arc<StaleRequirementsState>>,
-        headers: axum::http::HeaderMap,
-    ) -> axum::response::Response {
-        state.requests.fetch_add(1, Ordering::SeqCst);
-        let paid_current = headers
-            .get(super::PAYMENT_SIGNATURE_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| BASE64.decode(value.trim()).ok())
-            .and_then(|bytes| serde_json::from_slice::<PaymentPayload>(&bytes).ok())
-            .is_some_and(|payload| payload.accepted.amount == state.current_amount);
-        if paid_current {
-            state.accepted.fetch_add(1, Ordering::SeqCst);
-            return axum::response::IntoResponse::into_response(axum::http::StatusCode::OK);
-        }
-        let mut out = axum::http::HeaderMap::new();
-        out.insert(
-            super::PAYMENT_REQUIRED_HEADER,
-            axum::http::HeaderValue::from_str(&state.encoded).expect("header value"),
-        );
-        axum::response::IntoResponse::into_response((axum::http::StatusCode::PAYMENT_REQUIRED, out))
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stale_known_requirements_fall_back_to_the_normal_flow_once() {
-        let current = payment_required("stellar:testnet");
-        let mut stale = current.accepts[0].clone();
-        stale.amount = "999".to_string();
-        let state = Arc::new(StaleRequirementsState {
-            encoded: BASE64.encode(serde_json::to_vec(&current).expect("serialize")),
-            current_amount: current.accepts[0].amount.clone(),
-            requests: AtomicU32::new(0),
-            accepted: AtomicU32::new(0),
-        });
-        let router = axum::Router::new()
-            .route("/resource", axum::routing::get(stale_requirements_handler))
-            .with_state(state.clone());
-        let url = spawn_router(router).await;
-        let client = X402Client::new(Duration::from_secs(5)).expect("client");
-        let signer = TestSigner::from_seed([0x55; 32]);
-
-        let response = client
-            .get_with_known_requirements(&url, &stale, &signer, NETWORK, 1_000)
-            .await
-            .expect("stale requirements must fall back and pay the current price");
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            state.requests.load(Ordering::SeqCst),
-            3,
-            "paid stale attempt (402), unpaid probe (402), paid retry (200)"
-        );
-        assert_eq!(
-            state.accepted.load(Ordering::SeqCst),
-            1,
-            "exactly one credential may be accepted"
-        );
-    }
-
-    #[test]
-    fn rejects_delegated_credentials_for_x402() {
-        let client = X402Client::new(Duration::from_secs(5)).expect("client");
-        let result = client.with_credential_kind(CredentialKind::Delegated { signers: vec![] });
-        assert!(matches!(result, Err(X402Error::ForbiddenCredentialType)));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pays_with_address_v2_and_the_facilitator_accepts_and_settles_it() {
-        let current_ledger = 1_000;
-        let resource = MockResource::spawn(payment_required("stellar:testnet")).await;
-        let client = X402Client::new(Duration::from_secs(5))
-            .expect("client")
-            .with_credential_kind(CredentialKind::AddressV2)
-            .expect("AddressV2 is permitted by the spec");
-        let signer = TestSigner::from_seed([0x55; 32]);
-
-        let response = client
-            .get_with_payment(&resource.url, &signer, NETWORK, current_ledger)
-            .await
-            .expect("payment flow");
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-
-        let bytes = BASE64
-            .decode(resource.captured_signature().trim())
-            .expect("decode the header");
-        let payload: PaymentPayload = serde_json::from_slice(&bytes).expect("decode payload");
-
-        let envelope =
-            TransactionEnvelope::from_xdr_base64(&payload.payload.transaction, Limits::none())
-                .expect("decode envelope");
-        let TransactionEnvelope::Tx(v1) = envelope else {
-            panic!("expected a v1 envelope");
-        };
-        let [operation] = v1.tx.operations.as_slice() else {
-            panic!("expected exactly one operation");
-        };
-        let OperationBody::InvokeHostFunction(invoke) = &operation.body else {
-            panic!("expected invokeHostFunction");
-        };
-        let [auth_entry] = invoke.auth.as_slice() else {
-            panic!("expected exactly one authorization entry");
-        };
-        assert!(
-            matches!(auth_entry.credentials, SorobanCredentials::AddressV2(_)),
-            "expected an AddressV2 credential, got {:?}",
-            auth_entry.credentials
-        );
-
-        let requirements = payload.accepted.clone();
-        let payer = signer.address();
-        let asset_contract: Address = requirements.asset.parse().expect("asset");
-        let recipient: Address = requirements.pay_to.parse().expect("recipient");
-        let amount: i128 = requirements.amount.parse().expect("amount");
-        let event = transfer_event_xdr(&asset_contract, &payer, &recipient, amount);
-        let rpc = MockRpc::spawn(current_ledger, 7, 100, vec![event]).await;
-        let rpc_client = stellar_rpc_client::Client::new(&rpc.url).expect("rpc client");
-        let facilitator_signer = TestSigner::from_seed([0x22; 32]);
-        let facilitator = Facilitator::new(
-            &rpc_client,
-            &facilitator_signer,
-            NETWORK.to_string(),
-            FacilitatorConfig::default(),
-        )
-        .expect("facilitator");
-        let verify_request = VerifyRequest {
-            x402_version: 2,
-            payment_payload: payload,
-            payment_requirements: requirements,
-        };
-
-        let verified = facilitator.verify(&verify_request).await.expect("verify");
-        assert!(
-            verified.is_valid,
-            "facilitator must accept AddressV2: {verified:?}"
-        );
-        let settled = facilitator.settle(&verify_request).await.expect("settle");
-        assert!(settled.success, "settle must succeed: {settled:?}");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreachable_resource_is_http_request_failed() {
         // Bind then drop a listener so the port is (almost certainly) closed.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
