@@ -16,7 +16,7 @@ pub use client::{
     PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER,
 };
 pub use error::X402Error;
-pub use facilitator::{Facilitator, FacilitatorConfig, DEFAULT_RPC_TIMEOUT};
+pub use facilitator::{Facilitator, FacilitatorConfig, NetworkConfig, DEFAULT_RPC_TIMEOUT};
 pub use settlement::{
     InMemorySettlementStore, SettlementKey, SettlementRecord, SettlementState, SettlementStore,
 };

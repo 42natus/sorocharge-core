@@ -208,27 +208,103 @@ fn failure(
     }
 }
 
+/// One network a [`Facilitator`] serves: its RPC endpoint, the passphrase
+/// that identifies it, and the fee-paying account for that network.
+///
+/// Pass several to [`Facilitator::with_networks`] to serve more than one
+/// network from one facilitator. `verify` and `settle` route each request by
+/// `paymentRequirements.network`.
+pub struct NetworkConfig<'a> {
+    /// The Stellar network passphrase (pubnet or testnet).
+    pub network_passphrase: String,
+    /// RPC client for this network.
+    pub rpc: &'a stellar_rpc_client::Client,
+    /// Fee-paying account on this network.
+    pub signer: &'a dyn Signer,
+}
+
+/// One configured network's mutable settlement state.
+struct NetworkState<'a> {
+    rpc: &'a stellar_rpc_client::Client,
+    network_passphrase: String,
+    /// The CAIP-2 identifier of `network_passphrase`.
+    network: &'static str,
+    /// Never empty: the first lane is the facilitator's own account.
+    lanes: Vec<Lane<'a>>,
+    next_lane: AtomicUsize,
+}
+
+impl<'a> NetworkState<'a> {
+    /// Locks an idle fee-paying account, or queues for one if all are busy.
+    async fn acquire_lane(&self) -> (&Lane<'a>, MutexGuard<'_, Option<i64>>) {
+        let start = self.next_lane.fetch_add(1, Ordering::Relaxed) % self.lanes.len();
+        let (before, from_start) = self.lanes.split_at(start);
+        for lane in from_start.iter().chain(before) {
+            if let Ok(guard) = lane.next_sequence.try_lock() {
+                return (lane, guard);
+            }
+        }
+        let lane = &self.lanes[start];
+        (lane, lane.next_sequence.lock().await)
+    }
+
+    async fn ledger_next_sequence(
+        &self,
+        signer: &dyn Signer,
+        rpc_timeout: Duration,
+    ) -> Result<i64, X402Error> {
+        let account = match tokio::time::timeout(
+            rpc_timeout,
+            self.rpc.get_account(&signer.address().to_string()),
+        )
+        .await
+        {
+            Ok(Ok(account)) => account,
+            Ok(Err(error)) => {
+                return Err(X402Error::RpcFailed {
+                    reason: error.to_string(),
+                });
+            }
+            Err(_) => {
+                return Err(X402Error::RpcTimeout {
+                    method: "getAccount".to_string(),
+                });
+            }
+        };
+        account
+            .seq_num
+            .0
+            .checked_add(1)
+            .ok_or_else(|| X402Error::RpcFailed {
+                reason: "facilitator account's sequence number is exhausted".to_string(),
+            })
+    }
+}
+
 /// The x402 facilitator: verifies and settles `exact`-scheme payments on
 /// Stellar, sponsoring transaction fees from its own account.
 ///
 /// Build one and share it between requests. It remembers which payments it
 /// has settled and which sequence numbers it has used; an instance created
 /// per request has no memory of either.
+///
+/// A facilitator can serve several networks at once with
+/// [`with_networks`](Self::with_networks); each request is routed by its
+/// `paymentRequirements.network`. [`new`](Self::new) is the convenience
+/// constructor for a single network.
 pub struct Facilitator<'a> {
-    rpc: &'a stellar_rpc_client::Client,
-    /// Never empty: the first lane is the facilitator's own account.
-    lanes: Vec<Lane<'a>>,
-    next_lane: AtomicUsize,
+    /// Never empty; each configured network appears once.
+    networks: Vec<NetworkState<'a>>,
     store: Arc<dyn SettlementStore>,
-    network_passphrase: String,
-    /// The CAIP-2 identifier of `network_passphrase`.
-    network: &'static str,
     config: FacilitatorConfig,
 }
 
 impl<'a> Facilitator<'a> {
     /// `signer` is the facilitator's own fee-paying key: the account that
     /// becomes every settled transaction's source account.
+    ///
+    /// This is the convenience constructor for a single network; use
+    /// [`with_networks`](Self::with_networks) to serve several.
     ///
     /// # Example
     ///
@@ -275,14 +351,54 @@ impl<'a> Facilitator<'a> {
         network_passphrase: String,
         config: FacilitatorConfig,
     ) -> Result<Self, X402Error> {
-        let network = caip2_for_passphrase(&network_passphrase)?;
+        Self::with_networks(
+            [NetworkConfig {
+                network_passphrase,
+                rpc,
+                signer,
+            }],
+            config,
+        )
+    }
+
+    /// Builds a facilitator serving several `(network, RPC, signer)` entries.
+    ///
+    /// `verify` and `settle` route each request by
+    /// `paymentRequirements.network` and reject any network not configured
+    /// here. [`supported`](Self::supported) lists every configured network.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`X402Error::UnsupportedNetwork`] if any passphrase is neither
+    /// pubnet's nor testnet's, [`X402Error::DuplicateNetwork`] if two entries
+    /// map to the same network, and [`X402Error::NoNetworksConfigured`] if
+    /// `networks` is empty.
+    pub fn with_networks(
+        networks: impl IntoIterator<Item = NetworkConfig<'a>>,
+        config: FacilitatorConfig,
+    ) -> Result<Self, X402Error> {
+        let mut states: Vec<NetworkState<'a>> = Vec::new();
+        for entry in networks {
+            let network = caip2_for_passphrase(&entry.network_passphrase)?;
+            if states.iter().any(|state| state.network == network) {
+                return Err(X402Error::DuplicateNetwork {
+                    network: network.to_string(),
+                });
+            }
+            states.push(NetworkState {
+                rpc: entry.rpc,
+                network_passphrase: entry.network_passphrase,
+                network,
+                lanes: vec![Lane::new(entry.signer)],
+                next_lane: AtomicUsize::new(0),
+            });
+        }
+        if states.is_empty() {
+            return Err(X402Error::NoNetworksConfigured);
+        }
         Ok(Self {
-            rpc,
-            lanes: vec![Lane::new(signer)],
-            next_lane: AtomicUsize::new(0),
+            networks: states,
             store: Arc::new(InMemorySettlementStore::default()),
-            network_passphrase,
-            network,
             config,
         })
     }
@@ -293,15 +409,24 @@ impl<'a> Facilitator<'a> {
     /// Stellar accepts one pending transaction per source account, so one
     /// account settles about one payment per ledger and further calls queue.
     /// Every channel account adds one more concurrent settlement. An account
-    /// already in use by this facilitator is ignored.
+    /// already in use by this facilitator is ignored. When several networks
+    /// are configured, each signer is added to every network's lanes.
     #[must_use]
     pub fn with_channel_accounts(
         mut self,
         signers: impl IntoIterator<Item = &'a dyn Signer>,
     ) -> Self {
-        for signer in signers {
-            if !self.is_own_address(&signer.address()) {
-                self.lanes.push(Lane::new(signer));
+        let signers: Vec<&'a dyn Signer> = signers.into_iter().collect();
+        for network in &mut self.networks {
+            for signer in &signers {
+                let address = signer.address();
+                if !network
+                    .lanes
+                    .iter()
+                    .any(|lane| lane.signer.address() == address)
+                {
+                    network.lanes.push(Lane::new(*signer));
+                }
             }
         }
         self
@@ -315,10 +440,15 @@ impl<'a> Facilitator<'a> {
         self
     }
 
-    fn is_own_address(&self, address: &Address) -> bool {
-        self.lanes
+    /// Looks up the configured network for `network`, or fails as
+    /// [`X402Error::UnsupportedNetwork`].
+    fn network_for(&self, network: &str) -> Result<&NetworkState<'a>, X402Error> {
+        self.networks
             .iter()
-            .any(|lane| lane.signer.address() == *address)
+            .find(|state| state.network == network)
+            .ok_or_else(|| X402Error::UnsupportedNetwork {
+                network: network.to_string(),
+            })
     }
 
     /// Runs one Stellar RPC call under the configured per-call timeout.
@@ -341,38 +471,13 @@ impl<'a> Facilitator<'a> {
         }
     }
 
-    /// Locks an idle fee-paying account, or queues for one if all are busy.
-    async fn acquire_lane(&self) -> (&Lane<'a>, MutexGuard<'_, Option<i64>>) {
-        let start = self.next_lane.fetch_add(1, Ordering::Relaxed) % self.lanes.len();
-        let (before, from_start) = self.lanes.split_at(start);
-        for lane in from_start.iter().chain(before) {
-            if let Ok(guard) = lane.next_sequence.try_lock() {
-                return (lane, guard);
-            }
-        }
-        let lane = &self.lanes[start];
-        (lane, lane.next_sequence.lock().await)
-    }
-
-    async fn ledger_next_sequence(&self, signer: &dyn Signer) -> Result<i64, X402Error> {
-        let account = self
-            .bounded_rpc(
-                "getAccount",
-                self.rpc.get_account(&signer.address().to_string()),
-            )
-            .await?;
-        account
-            .seq_num
-            .0
-            .checked_add(1)
-            .ok_or_else(|| X402Error::RpcFailed {
-                reason: "facilitator account's sequence number is exhausted".to_string(),
-            })
-    }
-
     /// The checks that need no chain state: protocol fields, sponsorship,
-    /// transaction shape, and the facilitator-safety rules.
-    fn decode(&self, request: &VerifyRequest) -> Result<DecodedPayment, X402Error> {
+    /// transaction shape, and the facilitator-safety rules. Returns the
+    /// network state selected by `paymentRequirements.network`.
+    fn decode(
+        &self,
+        request: &VerifyRequest,
+    ) -> Result<(&NetworkState<'a>, DecodedPayment), X402Error> {
         if request.x402_version != 2 {
             return Err(X402Error::InvalidPaymentPayload {
                 reason: format!("unsupported x402Version {}", request.x402_version),
@@ -391,11 +496,7 @@ impl<'a> Facilitator<'a> {
                     .to_string(),
             });
         }
-        if request.payment_requirements.network != self.network {
-            return Err(X402Error::UnsupportedNetwork {
-                network: request.payment_requirements.network.clone(),
-            });
-        }
+        let network = self.network_for(&request.payment_requirements.network)?;
         // The spec defines only the sponsored flow. Settling anything else
         // would pay a fee that one side was told is not sponsored.
         if !request.payment_requirements.extra.are_fees_sponsored
@@ -418,7 +519,7 @@ impl<'a> Facilitator<'a> {
             .first()
             .and_then(|op| op.source_account.as_ref());
         let credential = credential_address_and_nonce(&auth_entry.credentials);
-        for lane in &self.lanes {
+        for lane in &network.lanes {
             let own = lane.signer.address();
             if op_source.is_some_and(|source| tx_source_matches(source, &own))
                 || tx_source_matches(&tx.source_account, &own)
@@ -429,24 +530,29 @@ impl<'a> Facilitator<'a> {
             }
         }
 
-        Ok(DecodedPayment {
-            envelope,
-            transfer,
-            tx,
-            auth_entry,
-        })
+        Ok((
+            network,
+            DecodedPayment {
+                envelope,
+                transfer,
+                tx,
+                auth_entry,
+            },
+        ))
     }
 
     /// Fully validates a payment, without touching chain state beyond a
     /// read-only simulation. A passing return already carries a verified
     /// signature.
     async fn validate(&self, request: &VerifyRequest) -> Result<ChargeParams, X402Error> {
-        self.validate_decoded(request, &self.decode(request)?).await
+        let (network, payment) = self.decode(request)?;
+        self.validate_decoded(request, network, &payment).await
     }
 
     async fn validate_decoded(
         &self,
         request: &VerifyRequest,
+        network: &NetworkState<'a>,
         payment: &DecodedPayment,
     ) -> Result<ChargeParams, X402Error> {
         let DecodedPayment {
@@ -487,7 +593,7 @@ impl<'a> Facilitator<'a> {
         }
 
         let current_ledger = self
-            .bounded_rpc("getLatestLedger", self.rpc.get_latest_ledger())
+            .bounded_rpc("getLatestLedger", network.rpc.get_latest_ledger())
             .await?
             .sequence;
 
@@ -519,7 +625,7 @@ impl<'a> Facilitator<'a> {
             &SignedEntry::from_xdr(auth_entry.clone()),
             &params,
             current_ledger,
-            &self.network_passphrase,
+            &network.network_passphrase,
         )
         .map_err(|e| X402Error::InvalidPaymentPayload {
             reason: e.to_string(),
@@ -528,7 +634,7 @@ impl<'a> Facilitator<'a> {
         let simulation = self
             .bounded_rpc(
                 "simulateTransaction",
-                self.rpc.simulate_transaction_envelope(envelope, None),
+                network.rpc.simulate_transaction_envelope(envelope, None),
             )
             .await?;
         if let Some(error) = simulation.error {
@@ -714,8 +820,8 @@ impl<'a> Facilitator<'a> {
     /// ```
     pub async fn settle(&self, request: &SettleRequest) -> Result<SettlementResponse, X402Error> {
         let network = request.payment_requirements.network.as_str();
-        let payment = match self.decode(request) {
-            Ok(payment) => payment,
+        let (network_state, payment) = match self.decode(request) {
+            Ok(decoded) => decoded,
             Err(e) => return Ok(failure(network, None, String::new(), e.to_string())),
         };
         let key = payment.settlement_key()?;
@@ -727,7 +833,7 @@ impl<'a> Facilitator<'a> {
             // is spent, so simulating a legitimate repeat would fail.
             if let Some(record) = self.store.get(&key)? {
                 match self
-                    .existing_outcome(request, &key, &fingerprint, record)
+                    .existing_outcome(request, network_state, &key, &fingerprint, record)
                     .await?
                 {
                     Some(outcome) => return Ok(outcome),
@@ -743,7 +849,10 @@ impl<'a> Facilitator<'a> {
                 continue;
             }
 
-            let params = match self.validate_decoded(request, &payment).await {
+            let params = match self
+                .validate_decoded(request, network_state, &payment)
+                .await
+            {
                 Ok(params) => params,
                 // A duplicate may have landed since the lookup above, which
                 // makes this simulation fail; report its outcome instead.
@@ -761,7 +870,9 @@ impl<'a> Facilitator<'a> {
                     .saturating_add(RETENTION_MARGIN_SECONDS),
             );
             if self.store.claim(&key, &fingerprint, retain_for)?.is_none() {
-                return self.submit_claimed(network, &key, &payment, &params).await;
+                return self
+                    .submit_claimed(network, network_state, &key, &payment, &params)
+                    .await;
             }
         }
     }
@@ -771,6 +882,7 @@ impl<'a> Facilitator<'a> {
     async fn existing_outcome(
         &self,
         request: &SettleRequest,
+        network_state: &NetworkState<'a>,
         key: &SettlementKey,
         fingerprint: &str,
         record: SettlementRecord,
@@ -797,26 +909,28 @@ impl<'a> Facilitator<'a> {
             .map_err(|_| X402Error::SettlementStoreFailed {
                 reason: format!("recorded transaction hash is invalid: {transaction}"),
             })?;
-        let response =
-            match tokio::time::timeout(self.config.rpc_timeout, self.rpc.get_transaction(&hash))
-                .await
-            {
-                Ok(Ok(response)) => response,
-                Ok(Err(e)) => {
-                    return Err(X402Error::SettlementFailed {
-                        reason: e.to_string(),
-                    });
-                }
-                Err(_) => {
-                    return Err(X402Error::SettlementUnknown {
-                        reason: format!(
-                            "getTransaction timed out after {:?}; the transaction may have been \
+        let response = match tokio::time::timeout(
+            self.config.rpc_timeout,
+            network_state.rpc.get_transaction(&hash),
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(e)) => {
+                return Err(X402Error::SettlementFailed {
+                    reason: e.to_string(),
+                });
+            }
+            Err(_) => {
+                return Err(X402Error::SettlementUnknown {
+                    reason: format!(
+                        "getTransaction timed out after {:?}; the transaction may have been \
                          submitted and can still settle on-chain",
-                            self.config.rpc_timeout
-                        ),
-                    });
-                }
-            };
+                        self.config.rpc_timeout
+                    ),
+                });
+            }
+        };
         let outcome = match response.status.as_str() {
             "SUCCESS" => SettlementResponse {
                 success: true,
@@ -846,6 +960,7 @@ impl<'a> Facilitator<'a> {
     async fn submit_claimed(
         &self,
         network: &str,
+        network_state: &NetworkState<'a>,
         key: &SettlementKey,
         payment: &DecodedPayment,
         params: &ChargeParams,
@@ -853,7 +968,7 @@ impl<'a> Facilitator<'a> {
         let mut claim = ClaimGuard::new(self.store.as_ref(), key);
         let payer = Some(params.payer.to_string());
 
-        let (lane, mut next_sequence) = self.acquire_lane().await;
+        let (lane, mut next_sequence) = network_state.acquire_lane().await;
         let ScAddress::Account(source) = lane.signer.address() else {
             return Ok(failure(
                 network,
@@ -864,7 +979,11 @@ impl<'a> Facilitator<'a> {
         };
         let mut sequence = match *next_sequence {
             Some(sequence) => sequence,
-            None => self.ledger_next_sequence(lane.signer).await?,
+            None => {
+                network_state
+                    .ledger_next_sequence(lane.signer, self.config.rpc_timeout)
+                    .await?
+            }
         };
         *next_sequence = Some(sequence);
 
@@ -884,7 +1003,9 @@ impl<'a> Facilitator<'a> {
         let simulation = self
             .bounded_rpc(
                 "simulateTransaction",
-                self.rpc.simulate_transaction_envelope(&sim_envelope, None),
+                network_state
+                    .rpc
+                    .simulate_transaction_envelope(&sim_envelope, None),
             )
             .await?;
         if let Some(error) = simulation.error {
@@ -929,7 +1050,7 @@ impl<'a> Facilitator<'a> {
             reason: e.to_string(),
         })?;
 
-        let network_id = network_id_hash(&self.network_passphrase);
+        let network_id = network_id_hash(&network_state.network_passphrase);
         let mut resynced = false;
         let hash = loop {
             let final_tx = rebuild_for_settlement(
@@ -966,7 +1087,7 @@ impl<'a> Facilitator<'a> {
 
             let error = match tokio::time::timeout(
                 self.config.rpc_timeout,
-                self.rpc.send_transaction(&envelope),
+                network_state.rpc.send_transaction(&envelope),
             )
             .await
             {
@@ -987,7 +1108,9 @@ impl<'a> Facilitator<'a> {
                 if is_bad_sequence(&error) && !resynced {
                     resynced = true;
                     self.store.update(key, SettlementState::InFlight)?;
-                    sequence = self.ledger_next_sequence(lane.signer).await?;
+                    sequence = network_state
+                        .ledger_next_sequence(lane.signer, self.config.rpc_timeout)
+                        .await?;
                     continue;
                 }
             }
@@ -998,7 +1121,7 @@ impl<'a> Facilitator<'a> {
 
         let outcome = match tokio::time::timeout(
             self.config.rpc_timeout,
-            self.rpc.get_transaction_polling(&hash, None),
+            network_state.rpc.get_transaction_polling(&hash, None),
         )
         .await
         {
@@ -1040,9 +1163,9 @@ impl<'a> Facilitator<'a> {
         Ok(outcome)
     }
 
-    /// `GET /supported`: advertises `exact` on whichever Stellar network
-    /// this facilitator instance was configured for, and the address
-    /// of every account it settles from.
+    /// `GET /supported`: advertises `exact` on every Stellar network this
+    /// facilitator instance was configured for, and the address of every
+    /// account it settles from.
     ///
     /// # Examples
     ///
@@ -1080,20 +1203,25 @@ impl<'a> Facilitator<'a> {
     /// ```
     #[must_use]
     pub fn supported(&self) -> SupportedResponse {
-        let mut signers = BTreeMap::new();
-        signers.insert(
-            "stellar:*".to_string(),
-            self.lanes
-                .iter()
-                .map(|lane| lane.signer.address().to_string())
-                .collect(),
-        );
-        SupportedResponse {
-            kinds: vec![SupportedKind {
+        let mut addresses: Vec<String> = Vec::new();
+        let mut kinds: Vec<SupportedKind> = Vec::with_capacity(self.networks.len());
+        for network in &self.networks {
+            kinds.push(SupportedKind {
                 x402_version: 2,
                 scheme: "exact".to_string(),
-                network: self.network.to_string(),
-            }],
+                network: network.network.to_string(),
+            });
+            for lane in &network.lanes {
+                let address = lane.signer.address().to_string();
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+            }
+        }
+        let mut signers = BTreeMap::new();
+        signers.insert("stellar:*".to_string(), addresses);
+        SupportedResponse {
+            kinds,
             extensions: vec![],
             signers,
         }
@@ -1174,6 +1302,36 @@ mod tests {
             .to_xdr_base64(Limits::none())
             .expect("encode envelope");
         let requirements = requirements();
+        VerifyRequest {
+            x402_version: 2,
+            payment_payload: PaymentPayload {
+                x402_version: 2,
+                resource: None,
+                accepted: requirements.clone(),
+                payload: StellarPayload { transaction },
+                extensions: serde_json::Map::new(),
+            },
+            payment_requirements: requirements,
+        }
+    }
+
+    /// Like [`request_for`], but signed for `passphrase` and naming `caip2`
+    /// in its payment requirements — used to exercise multi-network routing.
+    fn request_on_network(
+        params: &ChargeParams,
+        signer: &TestSigner,
+        passphrase: &str,
+        caip2: &str,
+    ) -> VerifyRequest {
+        let unsigned = build_charge_entry(params, CredentialKind::Legacy).expect("build entry");
+        let signed = sign_entry(unsigned, signer, passphrase).expect("sign entry");
+        let envelope =
+            build_payment_transaction_envelope(params, &signed).expect("payment envelope");
+        let transaction = envelope
+            .to_xdr_base64(Limits::none())
+            .expect("encode envelope");
+        let mut requirements = requirements();
+        requirements.network = caip2.to_string();
         VerifyRequest {
             x402_version: 2,
             payment_payload: PaymentPayload {
@@ -1862,7 +2020,7 @@ mod tests {
             .with_channel_accounts([&channel as &dyn Signer, &fx.signer]);
         assert_eq!(facilitator.supported().signers["stellar:*"].len(), 2);
 
-        let (held, _guard) = facilitator.acquire_lane().await;
+        let (held, _guard) = facilitator.networks[0].acquire_lane().await;
         let response = facilitator.settle(&fx.request()).await.expect("settle");
         assert!(response.success, "a busy account must not block the other");
         let submitted = TransactionEnvelope::from_xdr_base64(
@@ -1883,6 +2041,191 @@ mod tests {
             facilitator.validate(&from_channel).await,
             Err(X402Error::FacilitatorAddressConflict)
         ));
+    }
+
+    const PUBNET: &str = "Public Global Stellar Network ; September 2015";
+
+    /// One facilitator serves testnet and pubnet: verify and settle route by
+    /// `paymentRequirements.network`, each network uses only its own RPC, and
+    /// `supported()` lists both networks and both signer addresses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routes_verify_and_settle_by_network_and_lists_every_network() {
+        let testnet_signer = TestSigner::from_seed([0x22; 32]);
+        let pubnet_signer = TestSigner::from_seed([0x66; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let events = events_for(&params);
+        let testnet_rpc =
+            MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events.clone()).await;
+        let pubnet_rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events).await;
+        let testnet_client = stellar_rpc_client::Client::new(&testnet_rpc.url).expect("rpc");
+        let pubnet_client = stellar_rpc_client::Client::new(&pubnet_rpc.url).expect("rpc");
+        let facilitator = Facilitator::with_networks(
+            [
+                NetworkConfig {
+                    network_passphrase: NETWORK.to_string(),
+                    rpc: &testnet_client,
+                    signer: &testnet_signer,
+                },
+                NetworkConfig {
+                    network_passphrase: PUBNET.to_string(),
+                    rpc: &pubnet_client,
+                    signer: &pubnet_signer,
+                },
+            ],
+            FacilitatorConfig::default(),
+        )
+        .expect("multi-network facilitator");
+
+        let supported = facilitator.supported();
+        let networks: Vec<&str> = supported
+            .kinds
+            .iter()
+            .map(|kind| kind.network.as_str())
+            .collect();
+        assert_eq!(networks, vec![CAIP2, "stellar:pubnet"]);
+        assert_eq!(
+            supported.signers["stellar:*"].len(),
+            2,
+            "both configured signers must be advertised"
+        );
+
+        let testnet_request = request_on_network(&params, &payer, NETWORK, CAIP2);
+        let pubnet_request = request_on_network(&params, &payer, PUBNET, "stellar:pubnet");
+
+        let verified = facilitator.verify(&testnet_request).await.expect("verify");
+        assert!(verified.is_valid, "testnet verify: {verified:?}");
+        assert!(
+            !testnet_rpc.methods().is_empty(),
+            "testnet request must use the testnet RPC"
+        );
+        assert!(
+            pubnet_rpc.methods().is_empty(),
+            "testnet request must not touch the pubnet RPC"
+        );
+
+        let verified = facilitator.verify(&pubnet_request).await.expect("verify");
+        assert!(verified.is_valid, "pubnet verify: {verified:?}");
+        assert!(
+            pubnet_rpc
+                .methods()
+                .iter()
+                .any(|method| method == "getLatestLedger"),
+            "pubnet request must use the pubnet RPC"
+        );
+
+        let settled = facilitator
+            .settle(&testnet_request)
+            .await
+            .expect("testnet settle");
+        assert!(settled.success, "testnet settle: {settled:?}");
+        assert_eq!(settled.network, CAIP2);
+        assert_eq!(testnet_rpc.submitted_transactions().len(), 1);
+        assert_eq!(pubnet_rpc.submitted_transactions().len(), 0);
+
+        let settled = facilitator
+            .settle(&pubnet_request)
+            .await
+            .expect("pubnet settle");
+        assert!(settled.success, "pubnet settle: {settled:?}");
+        assert_eq!(settled.network, "stellar:pubnet");
+        assert_eq!(pubnet_rpc.submitted_transactions().len(), 1);
+        assert_eq!(testnet_rpc.submitted_transactions().len(), 1);
+    }
+
+    /// A network neither configured nor known is rejected by verify and
+    /// settle, and neither configured RPC is contacted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_an_unconfigured_network_without_touching_any_rpc() {
+        let testnet_signer = TestSigner::from_seed([0x22; 32]);
+        let pubnet_signer = TestSigner::from_seed([0x66; 32]);
+        let payer = TestSigner::from_seed([0x33; 32]);
+        let params = charge_params(&payer.address());
+        let events = events_for(&params);
+        let testnet_rpc =
+            MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events.clone()).await;
+        let pubnet_rpc = MockRpc::spawn(CURRENT_LEDGER, ACCOUNT_SEQ_NUM, 100, events).await;
+        let testnet_client = stellar_rpc_client::Client::new(&testnet_rpc.url).expect("rpc");
+        let pubnet_client = stellar_rpc_client::Client::new(&pubnet_rpc.url).expect("rpc");
+        let facilitator = Facilitator::with_networks(
+            [
+                NetworkConfig {
+                    network_passphrase: NETWORK.to_string(),
+                    rpc: &testnet_client,
+                    signer: &testnet_signer,
+                },
+                NetworkConfig {
+                    network_passphrase: PUBNET.to_string(),
+                    rpc: &pubnet_client,
+                    signer: &pubnet_signer,
+                },
+            ],
+            FacilitatorConfig::default(),
+        )
+        .expect("multi-network facilitator");
+
+        let mut request = request_on_network(&params, &payer, NETWORK, CAIP2);
+        request.payment_requirements.network = "stellar:bogus".to_string();
+        request.payment_payload.accepted.network = "stellar:bogus".to_string();
+
+        match facilitator.validate(&request).await {
+            Err(X402Error::UnsupportedNetwork { network }) => {
+                assert_eq!(network, "stellar:bogus");
+            }
+            other => panic!("expected UnsupportedNetwork, got {other:?}"),
+        }
+
+        let verified = facilitator.verify(&request).await.expect("verify");
+        assert!(!verified.is_valid);
+        assert!(
+            verified
+                .invalid_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("stellar:bogus")),
+            "verify must report the unsupported network: {verified:?}"
+        );
+
+        let settled = facilitator.settle(&request).await.expect("settle");
+        assert!(!settled.success);
+        assert!(
+            settled
+                .error_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("stellar:bogus")),
+            "settle must report the unsupported network: {settled:?}"
+        );
+
+        assert!(testnet_rpc.methods().is_empty());
+        assert!(pubnet_rpc.methods().is_empty());
+    }
+
+    #[test]
+    fn construction_rejects_duplicate_networks_and_an_empty_set() {
+        let rpc = stellar_rpc_client::Client::new("http://127.0.0.1:1").expect("rpc client");
+        let signer = TestSigner::from_seed([0x22; 32]);
+
+        let duplicate = Facilitator::with_networks(
+            [
+                NetworkConfig {
+                    network_passphrase: NETWORK.to_string(),
+                    rpc: &rpc,
+                    signer: &signer,
+                },
+                NetworkConfig {
+                    network_passphrase: NETWORK.to_string(),
+                    rpc: &rpc,
+                    signer: &signer,
+                },
+            ],
+            FacilitatorConfig::default(),
+        );
+        assert!(matches!(
+            duplicate.err(),
+            Some(X402Error::DuplicateNetwork { network }) if network == CAIP2
+        ));
+
+        let empty = Facilitator::with_networks([], FacilitatorConfig::default());
+        assert!(matches!(empty.err(), Some(X402Error::NoNetworksConfigured)));
     }
 
     fn deeply_nested_scval(depth: usize) -> ScVal {

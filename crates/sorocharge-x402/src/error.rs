@@ -249,6 +249,18 @@ pub enum X402Error {
     /// written, or held an invalid record. Nothing is submitted without a
     /// recorded claim, so a payment not yet broadcast stays that way.
     SettlementStoreFailed { reason: String },
+    /// The `resource.url` in a `402` challenge does not name the URL the
+    /// client actually requested, after normalising scheme, host, and path
+    /// (see `X402Client`). The client refuses to sign: paying would authorize
+    /// a transfer for a resource it did not ask for.
+    ResourceUrlMismatch { requested: String, offered: String },
+    /// Two entries passed to [`Facilitator::with_networks`](crate::Facilitator::with_networks)
+    /// resolved to the same CAIP-2 network identifier. Routing by network
+    /// would be ambiguous, so the facilitator refuses to construct.
+    DuplicateNetwork { network: String },
+    /// [`Facilitator::with_networks`](crate::Facilitator::with_networks) was
+    /// given no networks. A facilitator must serve at least one.
+    NoNetworksConfigured,
 }
 
 impl fmt::Display for X402Error {
@@ -328,6 +340,20 @@ impl fmt::Display for X402Error {
             ),
             Self::SettlementStoreFailed { reason } => {
                 write!(f, "settlement store failed: {reason}")
+            }
+            Self::ResourceUrlMismatch { requested, offered } => write!(
+                f,
+                "the 402 PAYMENT-REQUIRED resource url {offered:?} does not match the \
+                 requested url {requested:?}"
+            ),
+            Self::DuplicateNetwork { network } => {
+                write!(f, "network {network} is configured more than once")
+            }
+            Self::NoNetworksConfigured => {
+                write!(
+                    f,
+                    "a facilitator must be configured with at least one network"
+                )
             }
         }
     }

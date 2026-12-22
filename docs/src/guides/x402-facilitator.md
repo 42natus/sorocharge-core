@@ -22,6 +22,31 @@ let facilitator = Facilitator::new(
 
 `new` fails with `UnsupportedNetwork` for any passphrase other than pubnet's or testnet's.
 
+To serve several networks from one facilitator, pass `(network, RPC, signer)` entries to
+`Facilitator::with_networks` using `NetworkConfig`. `verify` and `settle` route each
+request by `paymentRequirements.network` and reject unknown networks; `supported()` lists
+every configured network and signer. Duplicate networks return `DuplicateNetwork`.
+
+```rust
+use sorocharge_x402::{Facilitator, FacilitatorConfig, NetworkConfig};
+
+let facilitator = Facilitator::with_networks(
+    [
+        NetworkConfig {
+            network_passphrase: "Public Global Stellar Network ; September 2015".to_string(),
+            rpc: &pubnet_rpc,
+            signer: &pubnet_signer,
+        },
+        NetworkConfig {
+            network_passphrase: "Test SDF Network ; September 2015".to_string(),
+            rpc: &testnet_rpc,
+            signer: &testnet_signer,
+        },
+    ],
+    FacilitatorConfig::default(),
+)?;
+```
+
 Build one `Facilitator` and share it between requests: it holds the record of settled
 payments and the sequence counter. An instance created per request loses both.
 
@@ -103,6 +128,6 @@ signs it, submits via `sendTransaction`, and polls until `SUCCESS` or `FAILED`.
 let supported = facilitator.supported();
 ```
 
-Returns a `SupportedResponse` naming the `exact` scheme on whichever network you
-configured, and your own address as a signer — wire this to a `/supported` route if your
-resource servers (or anyone else) need to discover it.
+Returns a `SupportedResponse` naming the `exact` scheme on every network you configured,
+and your own signer addresses — wire this to a `/supported` route if your resource servers
+(or anyone else) need to discover it.
