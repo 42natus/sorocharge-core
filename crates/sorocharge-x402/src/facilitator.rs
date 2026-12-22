@@ -14,8 +14,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use sorocharge_signer::{
     network_id_hash, verify_entry, verify_transfer_effects, Address, ChargeParams, SignedEntry,
@@ -507,13 +505,8 @@ impl<'a> Facilitator<'a> {
             return Err(X402Error::UnsponsoredFeesUnsupported);
         }
 
-        let tx_bytes = BASE64
-            .decode(&request.payment_payload.payload.transaction)
-            .map_err(|e| X402Error::XdrDecodingFailed {
-                reason: format!("invalid base64: {e}"),
-            })?;
-        let envelope = TransactionEnvelope::from_xdr(
-            tx_bytes.as_slice(),
+        let envelope = TransactionEnvelope::from_xdr_base64(
+            &request.payment_payload.payload.transaction,
             payment_transaction_xdr_limits(),
         )
         .map_err(|e| X402Error::XdrDecodingFailed {
