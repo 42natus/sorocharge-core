@@ -123,7 +123,8 @@ let response = client
 
 Terms that break the policy (an asset it does not allow, an amount over that asset's
 maximum, or a recipient outside an optional allowlist) fail with
-`X402Error::SpendingPolicyViolation` before anything is signed.
+`X402Error::SpendingPolicyViolation` before anything is signed. The client never
+follows redirects, so a payment credential is only ever sent to the URL you asked for.
 
 Run a facilitator's `/verify` and `/settle` behind your own HTTP framework:
 

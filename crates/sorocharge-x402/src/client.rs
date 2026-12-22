@@ -177,6 +177,23 @@ fn decode_header_json<T: serde::de::DeserializeOwned>(header_value: &str) -> Res
 
 /// The path used for resource-URL comparison: an empty path is treated as
 /// `/`, and any non-empty path is compared exactly.
+/// `Some((status, location))` when `response` is a redirect, which this
+/// client never follows (see "Redirects" on [`X402Client`]). A `304 Not
+/// Modified` is a cache answer, not a redirect, so it is left to the caller's
+/// ordinary status handling.
+fn redirect_of(response: &reqwest::Response) -> Option<(u16, Option<String>)> {
+    let status = response.status();
+    if !status.is_redirection() || status == reqwest::StatusCode::NOT_MODIFIED {
+        return None;
+    }
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    Some((status.as_u16(), location))
+}
+
 fn normalized_path(url: &reqwest::Url) -> &str {
     let path = url.path();
     if path.is_empty() {
@@ -220,6 +237,20 @@ fn encode_header_json<T: serde::Serialize>(value: &T) -> Result<String, X402Erro
 /// until it is given a policy with [`with_spending_policy`](Self::with_spending_policy),
 /// so spending without a ceiling is always a deliberate choice
 /// ([`SpendingPolicy::permissive`]), never the default.
+///
+/// # Redirects
+///
+/// The client never follows redirects, for either the unpaid probe or the
+/// payment-bearing request. Following one would let a server move the
+/// request to another origin: the `402` paid could then come from an origin
+/// the caller never named, and `reqwest` would forward the
+/// `PAYMENT-SIGNATURE` header there, because it strips only its own list of
+/// sensitive headers on a cross-origin redirect and that list does not
+/// include this one. A redirect is reported instead, as
+/// [`X402Error::RedirectRefused`] before payment or
+/// [`X402Error::RedirectRefusedAfterPayment`] after it, with the `Location`
+/// the server named, so a caller that trusts the new address can request it
+/// directly.
 pub struct X402Client {
     http: reqwest::Client,
     credential_kind: CredentialKind,
@@ -246,6 +277,8 @@ impl X402Client {
     pub fn new(request_timeout: std::time::Duration) -> Result<Self, X402Error> {
         let http = reqwest::Client::builder()
             .timeout(request_timeout)
+            // Never follow a redirect: see "Redirects" on `X402Client`.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| X402Error::HttpClientBuildFailed {
                 reason: e.to_string(),
@@ -495,14 +528,19 @@ impl X402Client {
         };
         let header_value = encode_header_json(&payload)?;
 
-        self.http
+        let response = self
+            .http
             .get(url)
             .header(PAYMENT_SIGNATURE_HEADER, header_value)
             .send()
             .await
             .map_err(|e| X402Error::HttpRequestFailed {
                 reason: e.to_string(),
-            })
+            })?;
+        if let Some((status, location)) = redirect_of(&response) {
+            return Err(X402Error::RedirectRefusedAfterPayment { status, location });
+        }
+        Ok(response)
     }
 
     /// Performs the full x402 client flow against `url`:
@@ -638,6 +676,11 @@ impl X402Client {
                 settlement,
             });
         }
+        if let Some((status, location)) = redirect_of(&first) {
+            // Not followed: the 402 this client pays must come from the
+            // origin the caller named. Nothing has been signed yet.
+            return Err(X402Error::RedirectRefused { status, location });
+        }
         if first.status() != reqwest::StatusCode::PAYMENT_REQUIRED {
             // Anything other than 200 / 402 on the unpaid request — including
             // a 5xx, which `retry_get` returns as-is rather than retrying —
@@ -716,6 +759,11 @@ impl X402Client {
                 reason: e.to_string(),
             })?;
 
+        if let Some((status, location)) = redirect_of(&second) {
+            // The credential reached only the requested origin; the redirect
+            // is not followed, so it is never sent anywhere else.
+            return Err(X402Error::RedirectRefusedAfterPayment { status, location });
+        }
         if second.status() != reqwest::StatusCode::OK {
             // The signed credential has been sent; the server may have
             // settled it before answering non-200. Surface that distinctly.
@@ -1790,5 +1838,247 @@ mod tests {
             0,
             "cached terms over the limit send nothing at all"
         );
+    }
+
+    // ---- Redirects (#399) ---------------------------------------------------
+
+    /// A second origin: `localhost` on its own port, where the resource under
+    /// test is on `127.0.0.1`. It answers like a payable resource and counts
+    /// every request and every `PAYMENT-SIGNATURE` it receives, so a redirect
+    /// the client followed would show up here.
+    struct OtherOrigin {
+        url: String,
+        requests: Arc<AtomicU32>,
+        signatures: Arc<AtomicU32>,
+    }
+
+    async fn spawn_other_origin() -> OtherOrigin {
+        let requests = Arc::new(AtomicU32::new(0));
+        let signatures = Arc::new(AtomicU32::new(0));
+        let encoded = BASE64
+            .encode(serde_json::to_vec(&payment_required("stellar:testnet")).expect("serialize"));
+        let (seen, signed) = (requests.clone(), signatures.clone());
+        let handler = move |headers: axum::http::HeaderMap| {
+            let encoded = encoded.clone();
+            let (seen, signed) = (seen.clone(), signed.clone());
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                if headers.contains_key(super::PAYMENT_SIGNATURE_HEADER) {
+                    signed.fetch_add(1, Ordering::SeqCst);
+                    return axum::response::IntoResponse::into_response(axum::http::StatusCode::OK);
+                }
+                let mut out = axum::http::HeaderMap::new();
+                out.insert(
+                    super::PAYMENT_REQUIRED_HEADER,
+                    axum::http::HeaderValue::from_str(&encoded).expect("header value"),
+                );
+                axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::PAYMENT_REQUIRED,
+                    out,
+                ))
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("localhost:0")
+            .await
+            .expect("bind an ephemeral localhost port");
+        let port = listener
+            .local_addr()
+            .expect("read the bound address")
+            .port();
+        let router = axum::Router::new().route("/resource", axum::routing::any(handler));
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("mock server");
+        });
+        let origin = OtherOrigin {
+            url: format!("http://localhost:{port}/resource"),
+            requests,
+            signatures,
+        };
+        // Control: the other origin is reachable, so zero requests below
+        // means the client never went there, not that it could not.
+        let probe = reqwest::get(&origin.url)
+            .await
+            .expect("other origin is reachable");
+        assert_eq!(probe.status(), reqwest::StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(origin.requests.swap(0, Ordering::SeqCst), 1);
+        origin
+    }
+
+    /// A resource on `127.0.0.1` that redirects with `status` to `location`:
+    /// every request when `paid_only` is false, otherwise only the
+    /// payment-bearing one (the unpaid probe gets the usual `402`).
+    async fn spawn_redirecting_resource(
+        status: axum::http::StatusCode,
+        location: String,
+        paid_only: bool,
+    ) -> String {
+        let encoded = BASE64
+            .encode(serde_json::to_vec(&payment_required("stellar:testnet")).expect("serialize"));
+        let handler = move |headers: axum::http::HeaderMap| {
+            let (encoded, location) = (encoded.clone(), location.clone());
+            async move {
+                if !paid_only || headers.contains_key(super::PAYMENT_SIGNATURE_HEADER) {
+                    let mut out = axum::http::HeaderMap::new();
+                    out.insert(
+                        axum::http::header::LOCATION,
+                        axum::http::HeaderValue::from_str(&location).expect("location"),
+                    );
+                    return axum::response::IntoResponse::into_response((status, out));
+                }
+                let mut out = axum::http::HeaderMap::new();
+                out.insert(
+                    super::PAYMENT_REQUIRED_HEADER,
+                    axum::http::HeaderValue::from_str(&encoded).expect("header value"),
+                );
+                axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::PAYMENT_REQUIRED,
+                    out,
+                ))
+            }
+        };
+        spawn_router(axum::Router::new().route("/resource", axum::routing::any(handler))).await
+    }
+
+    const REDIRECTS: [axum::http::StatusCode; 5] = [
+        axum::http::StatusCode::MOVED_PERMANENTLY,
+        axum::http::StatusCode::FOUND,
+        axum::http::StatusCode::SEE_OTHER,
+        axum::http::StatusCode::TEMPORARY_REDIRECT,
+        axum::http::StatusCode::PERMANENT_REDIRECT,
+    ];
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redirected_probe_is_refused_and_the_other_origin_is_never_asked() {
+        let other = spawn_other_origin().await;
+        let signer = TestSigner::from_seed([0x55; 32]);
+        for status in REDIRECTS {
+            let url = spawn_redirecting_resource(status, other.url.clone(), false).await;
+            let result = permissive_client()
+                .get_with_payment(&url, &signer, NETWORK, 1_000)
+                .await;
+            assert_eq!(
+                result.err(),
+                Some(X402Error::RedirectRefused {
+                    status: status.as_u16(),
+                    location: Some(other.url.clone()),
+                }),
+                "probe answered {status}"
+            );
+        }
+        assert_eq!(
+            other.requests.load(Ordering::SeqCst),
+            0,
+            "no 402 from another origin"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_same_origin_redirect_is_refused_too() {
+        // Redirects are disabled outright, so the documented behaviour does
+        // not depend on comparing origins.
+        let url = spawn_redirecting_resource(
+            axum::http::StatusCode::FOUND,
+            "/elsewhere".to_string(),
+            false,
+        )
+        .await;
+        let signer = TestSigner::from_seed([0x55; 32]);
+        let result = permissive_client()
+            .get_with_payment(&url, &signer, NETWORK, 1_000)
+            .await;
+        assert_eq!(
+            result.err(),
+            Some(X402Error::RedirectRefused {
+                status: 302,
+                location: Some("/elsewhere".to_string()),
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redirected_paid_request_never_forwards_the_credential() {
+        let other = spawn_other_origin().await;
+        let signer = TestSigner::from_seed([0x55; 32]);
+        for status in REDIRECTS {
+            let url = spawn_redirecting_resource(status, other.url.clone(), true).await;
+            let result = permissive_client()
+                .get_with_payment(&url, &signer, NETWORK, 1_000)
+                .await;
+            assert_eq!(
+                result.err(),
+                Some(X402Error::RedirectRefusedAfterPayment {
+                    status: status.as_u16(),
+                    location: Some(other.url.clone()),
+                }),
+                "paid request answered {status}"
+            );
+        }
+        assert_eq!(
+            other.signatures.load(Ordering::SeqCst),
+            0,
+            "PAYMENT-SIGNATURE must never reach the other origin"
+        );
+        assert_eq!(other.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redirected_known_requirements_request_never_forwards_the_credential() {
+        let other = spawn_other_origin().await;
+        let url = spawn_redirecting_resource(
+            axum::http::StatusCode::TEMPORARY_REDIRECT,
+            other.url.clone(),
+            false,
+        )
+        .await;
+        let terms = payment_required("stellar:testnet");
+        let signer = TestSigner::from_seed([0x55; 32]);
+        let result = permissive_client()
+            .get_with_known_requirements(&url, &terms.accepts[0], &signer, NETWORK, 1_000)
+            .await;
+        assert_eq!(
+            result.err(),
+            Some(X402Error::RedirectRefusedAfterPayment {
+                status: 307,
+                location: Some(other.url.clone()),
+            })
+        );
+        assert_eq!(other.signatures.load(Ordering::SeqCst), 0);
+        assert_eq!(other.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn not_modified_is_an_unexpected_status_not_a_redirect() {
+        let url = spawn_router(axum::Router::new().route(
+            "/resource",
+            axum::routing::get(|| async { axum::http::StatusCode::NOT_MODIFIED }),
+        ))
+        .await;
+        let signer = TestSigner::from_seed([0x55; 32]);
+        let result = permissive_client()
+            .get_with_payment(&url, &signer, NETWORK, 1_000)
+            .await;
+        assert_eq!(
+            result.err(),
+            Some(X402Error::UnexpectedStatus { status: 304 })
+        );
+    }
+
+    #[test]
+    fn redirect_errors_explain_whether_anything_was_sent() {
+        let before = X402Error::RedirectRefused {
+            status: 302,
+            location: Some("https://elsewhere.example/".to_string()),
+        }
+        .to_string();
+        assert!(
+            before.contains("nothing was signed") && before.contains("elsewhere.example"),
+            "{before}"
+        );
+        let after = X402Error::RedirectRefusedAfterPayment {
+            status: 307,
+            location: None,
+        }
+        .to_string();
+        assert!(after.contains("may have settled"), "{after}");
     }
 }

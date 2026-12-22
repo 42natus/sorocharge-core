@@ -271,6 +271,28 @@ pub enum X402Error {
     /// Under the default policy every payment is refused this way until the
     /// caller allows assets with `X402Client::with_spending_policy`.
     SpendingPolicyViolation(PolicyViolation),
+    /// The unpaid request was answered with a redirect (`3xx`). The client
+    /// never follows redirects: a `402` served by an origin the caller did not
+    /// name is a request to pay a stranger. Nothing has been signed or sent.
+    ///
+    /// `location` is the `Location` header, when present, so a caller that
+    /// trusts the new address can request it directly.
+    RedirectRefused {
+        status: u16,
+        location: Option<String>,
+    },
+    /// The payment-bearing request was answered with a redirect (`3xx`). The
+    /// credential reached only the origin the caller requested; the redirect
+    /// was not followed, so it was never sent anywhere else.
+    ///
+    /// Distinct from [`X402Error::RedirectRefused`] because a signed
+    /// credential *has* been sent to that origin, which may already have
+    /// settled it. As with [`X402Error::UnexpectedStatusAfterPayment`], do not
+    /// re-sign and resend without first confirming on-chain whether it settled.
+    RedirectRefusedAfterPayment {
+        status: u16,
+        location: Option<String>,
+    },
 }
 
 impl fmt::Display for X402Error {
@@ -368,11 +390,30 @@ impl fmt::Display for X402Error {
             Self::SpendingPolicyViolation(violation) => {
                 write!(f, "payment refused before signing: {violation}")
             }
+            Self::RedirectRefused { status, location } => write!(
+                f,
+                "the unpaid request was redirected ({status}{}); redirects are not followed, \
+                 and nothing was signed",
+                location_suffix(location.as_deref())
+            ),
+            Self::RedirectRefusedAfterPayment { status, location } => write!(
+                f,
+                "the payment-bearing request was redirected ({status}{}); the redirect was not \
+                 followed, but the credential reached the requested origin, which may have \
+                 settled it",
+                location_suffix(location.as_deref())
+            ),
         }
     }
 }
 
 impl std::error::Error for X402Error {}
+
+/// `" to <location>"` for a redirect message, or nothing when the response
+/// carried no `Location` header.
+fn location_suffix(location: Option<&str>) -> String {
+    location.map(|l| format!(" to {l}")).unwrap_or_default()
+}
 
 impl From<PolicyViolation> for X402Error {
     fn from(violation: PolicyViolation) -> Self {
