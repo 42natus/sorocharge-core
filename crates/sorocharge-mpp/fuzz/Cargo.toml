@@ -29,10 +29,6 @@ debug = 1
 [[bin]]
 name = "parse_payment_transaction"
 path = "fuzz_targets/parse_payment_transaction.rs"
-
-[[bin]]
-name = "decode_credential_and_charge_request"
-path = "fuzz_targets/decode_credential_and_charge_request.rs"
 test = false
 doc = false
 
@@ -45,6 +41,13 @@ doc = false
 [[bin]]
 name = "roundtrip_payment_challenge"
 path = "fuzz_targets/roundtrip_payment_challenge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_credential_and_charge_request"
+path = "fuzz_targets/decode_credential_and_charge_request.rs"
 test = false
 doc = false
 bench = false

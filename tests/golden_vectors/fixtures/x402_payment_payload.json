@@ -1,18 +1,26 @@
 {
-  "x402Version": 2,
-  "accepted": {
-    "scheme": "exact",
-    "network": "stellar:testnet",
-    "amount": "1000000",
-    "asset": "CAZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGMZTGGJH",
-    "payTo": "GDIEVMRSOQV3JKZ2CNUL2RQV4TTNAISKW4NAC25PQUQKGMWJO6DTOAE7",
-    "maxTimeoutSeconds": 60,
-    "extra": {
-      "areFeesSponsored": true
+  "referencePackage": "@x402/stellar",
+  "referenceVersion": "2.35.0",
+  "document": {
+    "x402Version": 2,
+    "resource": {
+      "url": "https://example.com/weather",
+      "description": "Access to protected content",
+      "mimeType": "application/json"
+    },
+    "accepted": {
+      "scheme": "exact",
+      "network": "stellar:testnet",
+      "amount": "10000000",
+      "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      "payTo": "GBHEGW3KWOY2OFH767EDALFGCUTBOEVBDQMCKU4APMDLQNBW5QV3W3KO",
+      "maxTimeoutSeconds": 60,
+      "extra": {
+        "areFeesSponsored": true
+      }
+    },
+    "payload": {
+      "transaction": "AAAAAgAAAABfixture"
     }
-  },
-  "payload": {
-    "transaction": "AAAAAgAAAABriIN4poutFUmHfB6FbFJu8GgXoPPTGQWREqFpPfvO1AAAAAAAAAAAAAAAAAAAAA=="
-  },
-  "extensions": {}
+  }
 }

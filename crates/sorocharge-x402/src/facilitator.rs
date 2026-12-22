@@ -299,78 +299,6 @@ pub struct Facilitator<'a> {
     config: FacilitatorConfig,
 }
 
-/// Runs the pure (non-RPC) validation portion of `Facilitator::validate` against a `VerifyRequest`
-/// using a given network passphrase, without requiring a live RPC client or network access.
-pub fn validate_request_offline(
-    request: &VerifyRequest,
-    network_passphrase: &str,
-) -> Result<(
-    stellar_xdr::Transaction,
-    stellar_xdr::SorobanAuthorizationEntry,
-    ChargeParams,
-), X402Error> {
-    // Replicate the pure structural and cryptographic verification steps of validate
-    let network_id = network_id_hash(network_passphrase);
-    let expected_network = crate::network::caip2_for_passphrase(network_passphrase)?;
-    if request.payment_requirements.network != expected_network {
-        return Err(X402Error::UnsupportedNetwork {
-            network: request.payment_requirements.network.clone(),
-        });
-    }
-    if request.payment_payload.accepted.scheme != request.payment_requirements.scheme
-        || request.payment_payload.accepted.network != request.payment_requirements.network
-        || request.payment_payload.accepted.amount != request.payment_requirements.amount
-        || request.payment_payload.accepted.asset != request.payment_requirements.asset
-        || request.payment_payload.accepted.pay_to != request.payment_requirements.pay_to
-        || request.payment_payload.accepted.max_timeout_seconds != request.payment_requirements.max_timeout_seconds
-    {
-        return Err(X402Error::InvalidPaymentPayload {
-            reason: "paymentPayload.accepted does not match paymentRequirements".to_string(),
-        });
-    }
-    let tx_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&request.payment_payload.payload.transaction)
-        .map_err(|e| X402Error::InvalidPaymentPayload {
-            reason: format!("base64 decode failed: {e}"),
-        });
-    let tx_bytes = match tx_bytes {
-        Ok(b) => b,
-        Err(e) => return Err(e),
-    };
-    let envelope = stellar_xdr::TransactionEnvelope::from_xdr(&tx_bytes, Limits::none())
-        .map_err(|e| X402Error::XdrDecodingFailed { reason: e.to_string() })?;
-    let (args, tx, auth) = parse_payment_transaction(&envelope)?;
-    if let Some(resource) = &request.payment_payload.resource {
-        if let Some(req_res) = &request.payment_requirements.resource {
-            // optional check
-        }
-    }
-    let credential_addr = credential_address(&auth.credentials);
-    let payer_address = Some(args.from.clone());
-    if credential_addr.as_ref() != payer_address.as_ref() {
-        return Err(X402Error::InvalidPaymentPayload {
-            reason: "credential address does not match transfer from address".to_string(),
-        });
-    }
-    let asset_contract = args.asset_contract.clone();
-    let amount = args.amount;
-    let recipient = args.to.clone();
-    let payer = args.from.clone();
-    let facilitator_addr = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([0u8; 32]))));
-    if payer == facilitator_addr {
-        return Err(X402Error::FacilitatorAddressConflict);
-    }
-    let charge_params = ChargeParams {
-        asset_contract,
-        amount,
-        payer,
-        recipient,
-        valid_until_ledger: 0,
-    };
-    verify_entry(&auth, &charge_params, network_id)?;
-    Ok((tx, auth, charge_params))
-}
-
 impl<'a> Facilitator<'a> {
     /// `signer` is the facilitator's own fee-paying key: the account that
     /// becomes every settled transaction's source account.
@@ -512,7 +440,7 @@ impl<'a> Facilitator<'a> {
         self
     }
 
-/// Looks up the configured network for `network`, or fails as
+    /// Looks up the configured network for `network`, or fails as
     /// [`X402Error::UnsupportedNetwork`].
     fn network_for(&self, network: &str) -> Result<&NetworkState<'a>, X402Error> {
         self.networks
@@ -546,7 +474,7 @@ impl<'a> Facilitator<'a> {
     /// The checks that need no chain state: protocol fields, sponsorship,
     /// transaction shape, and the facilitator-safety rules. Returns the
     /// network state selected by `paymentRequirements.network`.
-    pub(crate) fn decode(
+    fn decode(
         &self,
         request: &VerifyRequest,
     ) -> Result<(&NetworkState<'a>, DecodedPayment), X402Error> {
@@ -613,6 +541,13 @@ impl<'a> Facilitator<'a> {
         ))
     }
 
+    /// Runs the pure, offline part of verification ([`Self::decode`]) on a
+    /// request and discards the decoded payment. Exposed under the `fuzzing`
+    /// feature so the fuzz target can exercise it without an RPC connection.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn decode_offline(&self, request: &VerifyRequest) -> Result<(), X402Error> {
+        self.decode(request).map(|_| ())
+    }
     /// Fully validates a payment, without touching chain state beyond a
     /// read-only simulation. A passing return already carries a verified
     /// signature.
@@ -1312,6 +1247,63 @@ fn tx_source_matches(source: &stellar_xdr::MuxedAccount, address: &Address) -> b
     }
 }
 
+/// Entry point for the `verify_request_json` fuzz target.
+///
+/// Deserializes `data` as the `/verify` and `/settle` JSON body and, when it
+/// parses, runs the facilitator's offline checks on it: protocol fields,
+/// sponsorship, network routing, envelope decoding and the
+/// facilitator-address safety rules. The RPC-dependent half of
+/// `Facilitator::validate` (simulation, ledger lookups) is never reached, and
+/// the RPC client points at a closed local port, so the target stays offline.
+///
+/// Returns `true` if the bytes were a well-formed request that passed the
+/// offline checks. Malformed input must come back as an error, never a panic.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_verify_request_json(data: &[u8]) -> bool {
+    use std::sync::OnceLock;
+
+    struct OfflineSigner;
+
+    impl Signer for OfflineSigner {
+        fn sign_preimage(
+            &self,
+            _preimage: &[u8],
+        ) -> Result<[u8; 64], sorocharge_signer::SorochargeError> {
+            Ok([0u8; 64])
+        }
+
+        fn address(&self) -> Address {
+            ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                [0xFA; 32],
+            ))))
+        }
+    }
+
+    static RPC: OnceLock<stellar_rpc_client::Client> = OnceLock::new();
+    static SIGNER: OfflineSigner = OfflineSigner;
+
+    let Ok(request) = serde_json::from_slice::<VerifyRequest>(data) else {
+        return false;
+    };
+    if RPC.get().is_none() {
+        let Ok(client) = stellar_rpc_client::Client::new("http://127.0.0.1:1") else {
+            return false;
+        };
+        let _ = RPC.set(client);
+    }
+    let Some(rpc) = RPC.get() else {
+        return false;
+    };
+    let Ok(facilitator) = Facilitator::new(
+        rpc,
+        &SIGNER,
+        "Test SDF Network ; September 2015".to_string(),
+        FacilitatorConfig::default(),
+    ) else {
+        return false;
+    };
+    facilitator.decode_offline(&request).is_ok()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1428,6 +1420,36 @@ mod tests {
         )]
     }
 
+    /// The fuzz entry point accepts a real signed request and survives
+    /// malformed, truncated and wrongly shaped JSON without panicking.
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn fuzz_entry_point_accepts_valid_requests_and_rejects_malformed_ones() {
+        let payer = TestSigner::from_seed([0x11; 32]);
+        let params = charge_params(&payer.address());
+        let request = request_for(&params, &payer);
+        let json = serde_json::to_vec(&request).expect("serialize request");
+        if let Some(dir) = std::env::var_os("WRITE_FUZZ_SEED") {
+            std::fs::write(
+                std::path::Path::new(&dir).join("valid_verify_request.json"),
+                &json,
+            )
+            .expect("write seed");
+        }
+        assert!(crate::fuzzing::fuzz_verify_request_json(&json));
+
+        assert!(!crate::fuzzing::fuzz_verify_request_json(b""));
+        assert!(!crate::fuzzing::fuzz_verify_request_json(b"{"));
+        assert!(!crate::fuzzing::fuzz_verify_request_json(b"[]"));
+        assert!(!crate::fuzzing::fuzz_verify_request_json(
+            &json[..json.len() / 2]
+        ));
+
+        let mut wrong_version = request.clone();
+        wrong_version.x402_version = 1;
+        let json = serde_json::to_vec(&wrong_version).expect("serialize request");
+        assert!(!crate::fuzzing::fuzz_verify_request_json(&json));
+    }
     /// A payment naming a CAIP-2 network identifier with no mapping on this
     /// facilitator must fail as `UnsupportedNetwork`, carrying the offending
     /// identifier back — not as a generic payload or signature error.

@@ -36,6 +36,18 @@ The target reaches the parser through the `fuzzing`-gated
 lives in the crate-private `tx` module, so that re-export is the only way
 out-of-crate code (such as this harness) can reach it.
 
-## VerifyRequest Target
+## `verify_request_json`
 
-The `verify_request` fuzz target deserializes arbitrary bytes as `VerifyRequest` JSON and exercises `validate_request_offline` with a standard test network passphrase, testing bounded string validation and pure cryptographic/structural verification offline.
+Feeds arbitrary bytes to the JSON `VerifyRequest` the facilitator's `/verify`
+and `/settle` endpoints accept, then runs the offline checks of
+`Facilitator::validate` (protocol fields, sponsorship, network routing,
+envelope decoding, facilitator-address rules) through the `fuzzing`-gated
+`sorocharge_x402::fuzzing::fuzz_verify_request_json`. The RPC-dependent half is
+never reached and the RPC client points at a closed local port, so the target
+runs offline. The corpus seed `corpus/verify_request_json/valid_verify_request.json`
+is a real signed request from this crate's tests.
+
+```sh
+cd crates/sorocharge-x402/fuzz
+cargo fuzz run verify_request_json -- -max_total_time=60
+```

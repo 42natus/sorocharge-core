@@ -22,7 +22,6 @@ cargo install cargo-fuzz
 cd crates/sorocharge-mpp/fuzz
 cargo fuzz run parse_payment_transaction
 cargo fuzz run parse_payment_transaction -- -max_total_time=60
-cargo fuzz run decode_credential_and_charge_request -- -max_total_time=60
 ```
 
 Run from inside `fuzz/` so its `rust-toolchain.toml` (nightly) is honored even
@@ -42,10 +41,20 @@ Both are committed as raw XDR bytes. Add more by building an envelope in a
 test and writing `envelope.to_xdr(Limits::none())` under
 `fuzz/corpus/parse_payment_transaction/`.
 
-`fuzz/corpus/decode_credential_and_charge_request/` is seeded with the credentials
-from existing tests (`CREDENTIAL_JSON` and `HASH_CREDENTIAL_JSON`).
-
 The target reaches the parser through the `fuzzing`-gated
 `sorocharge_mpp::fuzzing::parse_payment_transaction` re-export. The parser
 lives in the crate-private `tx` module, so that re-export is the only way
 out-of-crate code (such as this harness) can reach it.
+
+## `decode_credential_and_charge_request`
+
+Feeds arbitrary bytes to the decoders the server runs on untrusted client
+input: the JSON `Credential` and the base64url `ChargeRequest` that the
+credential's challenge echoes back. The seed corpus holds the pull and push
+credentials from the golden vectors (`tests/golden_vectors/fixtures`) and the
+request they carry.
+
+```sh
+cd crates/sorocharge-mpp/fuzz
+cargo fuzz run decode_credential_and_charge_request -- -max_total_time=60
+```
