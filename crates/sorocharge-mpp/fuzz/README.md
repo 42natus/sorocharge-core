@@ -45,3 +45,16 @@ The target reaches the parser through the `fuzzing`-gated
 `sorocharge_mpp::fuzzing::parse_payment_transaction` re-export. The parser
 lives in the crate-private `tx` module, so that re-export is the only way
 out-of-crate code (such as this harness) can reach it.
+
+## `decode_credential_and_charge_request`
+
+Feeds arbitrary bytes to the decoders the server runs on untrusted client
+input: the JSON `Credential` and the base64url `ChargeRequest` that the
+credential's challenge echoes back. The seed corpus holds the pull and push
+credentials from the golden vectors (`tests/golden_vectors/fixtures`) and the
+request they carry.
+
+```sh
+cd crates/sorocharge-mpp/fuzz
+cargo fuzz run decode_credential_and_charge_request -- -max_total_time=60
+```
